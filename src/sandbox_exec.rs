@@ -60,6 +60,8 @@ fn configure_command(
     disabled_categories: &[HardeningCategory],
     scratch_dir: Option<&Path>,
     proxy_port: Option<u16>,
+    allow_localhost: &[u16],
+    allow_localhost_any: bool,
     agent: Agent,
     gh_guard: &crate::config::GhGuardPolicy,
     git_guard: &crate::config::GitGuardPolicy,
@@ -95,6 +97,23 @@ fn configure_command(
         }
     }
 
+    // Default DOTNET_CLI_HOME to the already-resolved, already-validated sandbox
+    // home dir. Newer .NET SDKs no longer fall back to $HOME when resolving
+    // their CLI home directory, and their fallback (a getpwuid-based lookup)
+    // fails inside the sandbox — without DOTNET_CLI_HOME set, `dotnet build`
+    // crashes at startup with "The user's home directory could not be
+    // determined" before it ever reaches the project. Skipped when the parent
+    // env already has a DOTNET_CLI_HOME (it's in ENV_ALLOWLIST, so it would
+    // otherwise pass through unchanged) — the user's own value may legitimately
+    // differ from HOME (e.g. a relocated CLI state dir) and must not be
+    // clobbered.
+    let user_dotnet_cli_home = parent_env
+        .iter()
+        .any(|(k, v)| k == "DOTNET_CLI_HOME" && !v.is_empty());
+    if !user_dotnet_cli_home {
+        cmd.env("DOTNET_CLI_HOME", home_dir);
+    }
+
     // Tell mise to ignore config files in ancestor directories that the sandbox blocks.
     let ignored = compute_mise_ignored_paths(project_dir, home_dir);
     if !ignored.is_empty() {
@@ -119,12 +138,20 @@ fn configure_command(
         cmd.env("HTTPS_PROXY", &proxy_url);
         cmd.env("http_proxy", &proxy_url);
         cmd.env("https_proxy", &proxy_url);
-        // On macOS, exclude loopback from proxying — Seatbelt enforces localhost
-        // isolation at the kernel level, and MCP servers/dev servers need direct access.
-        // On Linux, do NOT exclude localhost — the proxy is the only mechanism to
-        // mediate/deny loopback connections (Landlock cannot filter by IP).
+        // Exclude loopback from proxying when localhost access is explicitly enabled:
+        //   - macOS: always excluded — Seatbelt enforces localhost at the kernel level.
+        //   - Linux: excluded only when the user opened specific localhost ports or
+        //     --allow-localhost-any. Without explicit localhost access, the proxy is
+        //     the sole mechanism blocking loopback connections (Landlock is port-based
+        //     only and cannot distinguish localhost from remote hosts).
         #[cfg(target_os = "macos")]
-        {
+        let set_no_proxy = {
+            let _ = (allow_localhost, allow_localhost_any); // used on Linux only
+            true
+        };
+        #[cfg(not(target_os = "macos"))]
+        let set_no_proxy = allow_localhost_any || !allow_localhost.is_empty();
+        if set_no_proxy {
             cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
             cmd.env("no_proxy", "localhost,127.0.0.1,::1");
         }
@@ -139,13 +166,22 @@ fn configure_command(
             if gh_guard.inject_token {
                 inject_gh_token_if_needed(cmd, agent);
             }
-            // Cache token to file so the wrapper can serve `gh auth token` requests
-            // without exposing the token as an env var to all child processes.
+            // Cache token to file so the wrapper can serve `gh auth token`
+            // requests without exposing the token as an env var to all child
+            // processes. NOTE (Finding 3): this is best-effort, NOT a same-UID
+            // boundary. The scratch dir is the agent's TMPDIR, and the gh
+            // wrapper runs as the agent's UID *inside* the sandbox, so whatever
+            // the wrapper can read the agent can read too. What this buys: the
+            // token is not an inherited env var (so it can't leak via `/proc/*/
+            // environ` of every child), and the file is 0600 and deleted after
+            // the first read (see `serve_cached_gh_token`), which narrows — but
+            // does not close — the window. A determined agent that reads
+            // `$TMPDIR/.gh-token` before the legitimate consumer still wins.
             if gh_guard.block_auth_token {
                 cache_gh_token_to_file(scratch, agent);
             }
         }
-        install_command_wrappers(cmd, scratch, gh_guard, git_guard);
+        install_command_wrappers(cmd, scratch, project_dir, gh_guard, git_guard);
     }
 }
 
@@ -193,7 +229,21 @@ fn inject_gh_token_if_needed(cmd: &mut Command, agent: Agent) {
 ///
 /// The gh wrapper script reads this file to serve `gh auth token` requests
 /// without exposing the token as an environment variable to all child processes.
-/// The file is owner-readable only (mode 0o600).
+/// The file is owner-readable only (mode 0o600) and is deleted after the first
+/// read (see `serve_cached_gh_token`).
+///
+/// # Security scope (Finding 3): best-effort, not a same-UID boundary
+///
+/// The scratch dir IS the agent's `TMPDIR`, and the gh wrapper that consumes
+/// this file runs as the agent's own UID *inside* the sandbox. Anything the
+/// wrapper can read the agent can read at the same UID, so a filesystem `deny`
+/// on this path is not viable (it would break the wrapper). What
+/// `block_auth_token` genuinely delivers is keeping the token OUT of the
+/// process environment so it can't be scraped from every child's `/proc/*/
+/// environ`; the 0600 mode + one-time-read deletion narrow the file's exposure
+/// window. They do NOT prevent a determined same-UID agent from `cat`-ing
+/// `$TMPDIR/.gh-token` before the legitimate read. Do not treat this as
+/// confidentiality against an adversarial agent.
 fn cache_gh_token_to_file(scratch_dir: &Path, agent: Agent) {
     // Only cache for Copilot — other agents have their own auth
     if agent != Agent::Copilot {
@@ -250,6 +300,7 @@ fn cache_gh_token_to_file(scratch_dir: &Path, agent: Agent) {
 fn install_command_wrappers(
     cmd: &mut Command,
     scratch_dir: &Path,
+    project_dir: &Path,
     gh_guard: &crate::config::GhGuardPolicy,
     git_guard: &crate::config::GitGuardPolicy,
 ) {
@@ -272,8 +323,31 @@ fn install_command_wrappers(
     if gh_guard.enabled
         && let Some(real_gh) = which_binary("gh")
     {
+        let repo_scope = if gh_guard.scope_check {
+            if let Some(real_git) = which_binary("git") {
+                match crate::gh_proxy::detect_current_repo(&real_git, project_dir) {
+                    Ok(repo) => Some(repo),
+                    Err(reason) => {
+                        ui::warn(&format!(
+                            "gh guard could not capture repository scope: {reason}. \
+                             Scope-checked commands will be blocked."
+                        ));
+                        None
+                    }
+                }
+            } else {
+                ui::warn(
+                    "gh guard could not find Git to capture repository scope. \
+                     Scope-checked commands will be blocked.",
+                );
+                None
+            }
+        } else {
+            None
+        };
         let script = crate::gh_proxy::generate_wrapper_script(
             &real_gh.to_string_lossy(),
+            repo_scope.as_deref(),
             &cplt_str,
             gh_guard,
         );
@@ -313,7 +387,7 @@ fn install_command_wrappers(
 }
 
 /// Find a binary in PATH by name.
-fn which_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn which_binary(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
@@ -324,34 +398,30 @@ fn which_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Spawn a sandboxed command, forward signals, and wait for exit.
-///
-/// Handles SIGTTOU/SIGTTIN suppression (Node.js terminal raw mode),
-/// SIGTERM/SIGHUP forwarding to the child, and cleanup on exit.
-fn spawn_and_wait(cmd: &mut Command) -> u8 {
-    // Ignore SIGTTOU/SIGTTIN — copilot (Node.js) may manipulate terminal
-    // settings (raw mode), and when the child exits the terminal state can
-    // cause these signals to be sent to us.
+/// Ignore SIGTTOU/SIGTTIN — copilot (Node.js) may manipulate terminal
+/// settings (raw mode), and when the child exits the terminal state can
+/// cause these signals to be sent to us.
+fn ignore_terminal_stop_signals() {
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
     }
+}
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            ui::error(&format!("Failed to start sandboxed process: {e}"));
-            return 1;
-        }
-    };
+fn restore_terminal_stop_signals() {
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+        libc::signal(libc::SIGTTIN, libc::SIG_DFL);
+    }
+}
 
+/// Forward SIGTERM/SIGHUP to an already-spawned child and wait for it,
+/// translating the exit status to a u8 exit code (128 + signal if killed).
+fn forward_and_wait(mut child: std::process::Child) -> u8 {
     let child_pid = child.id() as i32;
-
-    // Forward SIGTERM/SIGHUP to the child (these aren't sent by the terminal)
     install_signal_forwarding(child_pid);
 
-    // POSIX: if killed by signal, exit with 128 + signal number
-    let status = match child.wait() {
+    match child.wait() {
         Ok(status) => status
             .code()
             .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s)) as u8,
@@ -362,13 +432,27 @@ fn spawn_and_wait(cmd: &mut Command) -> u8 {
             }
             1
         }
+    }
+}
+
+/// Spawn a sandboxed command, forward signals, and wait for exit.
+///
+/// Handles SIGTTOU/SIGTTIN suppression (Node.js terminal raw mode),
+/// SIGTERM/SIGHUP forwarding to the child, and cleanup on exit.
+fn spawn_and_wait(cmd: &mut Command) -> u8 {
+    ignore_terminal_stop_signals();
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            ui::error(&format!("Failed to start sandboxed process: {e}"));
+            restore_terminal_stop_signals();
+            return 1;
+        }
     };
 
-    unsafe {
-        libc::signal(libc::SIGTTOU, libc::SIG_DFL);
-        libc::signal(libc::SIGTTIN, libc::SIG_DFL);
-    }
-
+    let status = forward_and_wait(child);
+    restore_terminal_stop_signals();
     status
 }
 
@@ -467,6 +551,8 @@ pub fn exec(
         disabled_categories,
         sandbox.scratch_dir.as_deref(),
         sandbox.proxy_port,
+        &sandbox.allow_localhost,
+        sandbox.allow_localhost_any,
         sandbox.agent,
         gh_guard,
         git_guard,
@@ -526,11 +612,24 @@ pub fn preflight(_sandbox: &super::PreparedSandbox) -> Result<(), String> {
     Ok(())
 }
 
-/// Execute copilot inside a Landlock + seccomp sandbox.
+/// Execute the agent inside a Landlock + seccomp sandbox, optionally wrapped
+/// with Bubblewrap namespaces.
 ///
-/// The sandbox is applied via a `pre_exec` hook that runs in the child
-/// process between fork() and exec(). All allocation and I/O was done
-/// in the parent via `precompute()` — the hook only makes raw syscalls.
+/// # Layering
+///
+/// - **Without bwrap**: Landlock + seccomp are applied via a `pre_exec` hook
+///   that runs in the child between `fork()` and `execve()`.
+/// - **With bwrap**: the pre_exec hook is deliberately **not** installed on the
+///   `bwrap` process — our seccomp filter `EPERM`s `unshare`/`mount` and the
+///   Landlock domain blocks the bind-mount sources, either of which would
+///   prevent bwrap from building its namespaces. Instead bwrap runs
+///   unrestricted and re-execs this binary as an in-namespace helper (see
+///   [`super::bubblewrap`]) which applies Landlock + seccomp to itself and then
+///   `execve`s the agent. Landlock + seccomp therefore end up enforced on the
+///   agent, never on bwrap and never dropped.
+///
+/// If the bwrap path cannot start (auto-detect only), it degrades gracefully to
+/// the direct Landlock + seccomp path below.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn exec(
@@ -546,6 +645,38 @@ pub fn exec(
 ) -> u8 {
     use std::os::unix::process::CommandExt as _;
 
+    // Bubblewrap-wrapped path (namespaces + in-namespace Landlock/seccomp).
+    if let Some(wrapper) = sandbox.bwrap_wrapper.as_ref() {
+        match exec_bwrap(
+            sandbox,
+            wrapper,
+            copilot_bin,
+            copilot_args,
+            extra_pass_env,
+            inherit_env,
+            disabled_categories,
+            deny_env,
+            gh_guard,
+            git_guard,
+        ) {
+            BwrapOutcome::Ran(code) => return code,
+            BwrapOutcome::Fallback => {
+                ui::warn("Bubblewrap could not start; using Landlock + seccomp only.");
+                if wrapper.deny_mask_count > 0 {
+                    // prepare() already announced these as enforced.
+                    ui::warn(&format!(
+                        "{} deny path(s) are NOT enforced in this run: the mount masks \
+                         went with Bubblewrap, and Landlock cannot deny subpaths within \
+                         allowed directories.",
+                        wrapper.deny_mask_count
+                    ));
+                }
+                // fall through to the direct path
+            }
+        }
+    }
+
+    // Direct Landlock + seccomp path (also the auto-detect fallback).
     let mut cmd = Command::new(copilot_bin);
 
     configure_command(
@@ -558,6 +689,8 @@ pub fn exec(
         disabled_categories,
         sandbox.scratch_dir.as_deref(),
         sandbox.proxy_port,
+        &sandbox.allow_localhost,
+        sandbox.allow_localhost_any,
         sandbox.agent,
         gh_guard,
         git_guard,
@@ -580,4 +713,235 @@ pub fn exec(
     }
 
     spawn_and_wait(&mut cmd)
+}
+
+/// Outcome of attempting the bubblewrap-wrapped execution.
+#[cfg(target_os = "linux")]
+enum BwrapOutcome {
+    /// The wrapped process ran (or bwrap failed under explicit `--use-bubblewrap`,
+    /// which is a hard error rather than a fallback); carries the exit code.
+    Ran(u8),
+    /// bwrap could not start on the auto-detect path — caller should fall back.
+    Fallback,
+}
+
+/// Run the agent under bwrap: `bwrap [ns args] -- <cplt re-entry helper>`.
+///
+/// bwrap builds the namespaces, then re-execs this binary as the in-namespace
+/// helper (dispatched by the `.init_array` constructor in [`super::bubblewrap`]
+/// via the [`super::bubblewrap::ENV_INNER_POLICY`] env var). The helper applies
+/// Landlock + seccomp bound to the in-namespace inodes and `execve`s the agent.
+///
+/// A confirm pipe carries one byte from the helper (written just before it
+/// `execve`s the agent). If the parent sees EOF instead — i.e. the helper never
+/// applied the sandbox and the agent never ran — auto-detect falls back cleanly
+/// with no risk of running the agent twice.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn exec_bwrap(
+    sandbox: &super::PreparedSandbox,
+    wrapper: &super::bubblewrap::BubblewrapWrapper,
+    copilot_bin: &Path,
+    copilot_args: &[String],
+    extra_pass_env: &[String],
+    inherit_env: bool,
+    disabled_categories: &[HardeningCategory],
+    deny_env: &[String],
+    gh_guard: &crate::config::GhGuardPolicy,
+    git_guard: &crate::config::GitGuardPolicy,
+) -> BwrapOutcome {
+    // The re-entry helper is this very binary; bwrap execs it by absolute path
+    // (visible inside the namespace via `--ro-bind / /`).
+    let cplt_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return bwrap_setup_failed(wrapper, &format!("cannot locate cplt binary: {e}")),
+    };
+
+    // Serialize the Landlock policy + agent argv for the helper to re-apply.
+    let policy_bytes = match super::bubblewrap::serialize_policy(wrapper, copilot_bin, copilot_args)
+    {
+        Ok(b) => b,
+        Err(e) => return bwrap_setup_failed(wrapper, &format!("policy setup failed: {e}")),
+    };
+
+    // Policy pipe: parent pre-loads the serialized policy; the helper inherits
+    // the read end through bwrap (our pipe fds are not CLOEXEC and bwrap passes
+    // inherited fds through). A pipe rather than a file because the namespace's
+    // fresh `--tmpfs /tmp` would shadow a policy file in the host temp dir, and
+    // no policy data touches the disk. Writing before spawn is deadlock-free
+    // only while the payload fits the pipe buffer (64 KiB on Linux) — enforced.
+    if policy_bytes.len() > 60_000 {
+        return bwrap_setup_failed(wrapper, "policy too large for the transfer pipe");
+    }
+    let mut policy_fds = [0i32; 2];
+    if unsafe { libc::pipe(policy_fds.as_mut_ptr()) } != 0 {
+        return bwrap_setup_failed(wrapper, "cannot create policy pipe");
+    }
+    let (policy_read_fd, policy_write_fd) = (policy_fds[0], policy_fds[1]);
+    let written = unsafe {
+        libc::write(
+            policy_write_fd,
+            policy_bytes.as_ptr().cast(),
+            policy_bytes.len(),
+        )
+    };
+    // Close the write end now so the helper sees EOF after the payload.
+    unsafe {
+        libc::close(policy_write_fd);
+    }
+    if written != policy_bytes.len() as isize {
+        unsafe {
+            libc::close(policy_read_fd);
+        }
+        return bwrap_setup_failed(wrapper, "short write to policy pipe");
+    }
+
+    // Confirm pipe: read end stays in the parent (CLOEXEC), write end is
+    // inherited through bwrap into the helper.
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        unsafe {
+            libc::close(policy_read_fd);
+        }
+        return bwrap_setup_failed(wrapper, "cannot create confirm pipe");
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    unsafe {
+        libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    let mut bwrap_argv = wrapper.bwrap_args.clone();
+    bwrap_argv.push("--".to_string());
+    bwrap_argv.push(cplt_exe.to_string_lossy().into_owned());
+
+    let mut cmd = Command::new(&wrapper.bwrap_path);
+    cmd.args(&bwrap_argv);
+    configure_command(
+        &mut cmd,
+        &[],
+        &sandbox.project_dir,
+        &sandbox.home_dir,
+        extra_pass_env,
+        inherit_env,
+        disabled_categories,
+        sandbox.scratch_dir.as_deref(),
+        sandbox.proxy_port,
+        &sandbox.allow_localhost,
+        sandbox.allow_localhost_any,
+        sandbox.agent,
+        gh_guard,
+        git_guard,
+    );
+    for var in deny_env {
+        cmd.env_remove(var);
+    }
+    // Set the re-entry env AFTER configure_command so a `clear_first` env build
+    // cannot wipe them.
+    cmd.env(
+        super::bubblewrap::ENV_INNER_POLICY,
+        policy_read_fd.to_string(),
+    );
+    cmd.env(super::bubblewrap::ENV_CONFIRM_FD, write_fd.to_string());
+
+    ignore_terminal_stop_signals();
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            restore_terminal_stop_signals();
+            unsafe {
+                libc::close(policy_read_fd);
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return bwrap_setup_failed(wrapper, &format!("failed to spawn bwrap: {e}"));
+        }
+    };
+
+    // Close the parent's copies: the helper has its own inherited descriptors,
+    // and dropping the confirm write end makes EOF observable if the helper
+    // never writes the confirm byte.
+    unsafe {
+        libc::close(policy_read_fd);
+        libc::close(write_fd);
+    }
+    let confirm = read_confirm_byte(read_fd);
+    unsafe {
+        libc::close(read_fd);
+    }
+
+    if matches!(confirm, ConfirmResult::Eof) {
+        // Helper never applied the sandbox and never execed the agent — reap
+        // the child and fall back (agent has not run, so no double execution).
+        let _ = forward_and_wait(child);
+        restore_terminal_stop_signals();
+        return bwrap_setup_failed(wrapper, "namespace helper did not apply the sandbox");
+    }
+
+    let code = forward_and_wait(child);
+    restore_terminal_stop_signals();
+    BwrapOutcome::Ran(code)
+}
+
+/// Map a bwrap start-up failure to an outcome: hard error when bwrap was
+/// explicitly requested, graceful fallback on auto-detect.
+#[cfg(target_os = "linux")]
+fn bwrap_setup_failed(
+    wrapper: &super::bubblewrap::BubblewrapWrapper,
+    detail: &str,
+) -> BwrapOutcome {
+    if wrapper.strict {
+        ui::error(&format!("Bubblewrap requested but {detail}."));
+        BwrapOutcome::Ran(1)
+    } else {
+        BwrapOutcome::Fallback
+    }
+}
+
+/// Result of waiting for the confirm byte from the bwrap re-entry helper.
+#[cfg(target_os = "linux")]
+enum ConfirmResult {
+    /// The helper applied the sandbox and is about to run the agent.
+    Confirmed,
+    /// All write ends closed with no byte — the helper did not apply the sandbox.
+    Eof,
+    /// Timed out or errored; treat as "probably running" to avoid a double run.
+    Unknown,
+}
+
+/// Wait (bounded) for the helper's confirm byte.
+///
+/// The helper writes the byte within milliseconds of startup; the generous
+/// timeout only guards against a stuck descriptor and is treated as `Unknown`
+/// (proceed to wait) rather than a fallback, so the agent is never run twice.
+#[cfg(target_os = "linux")]
+fn read_confirm_byte(fd: i32) -> ConfirmResult {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let r = unsafe { libc::poll(&raw mut pfd, 1, 15_000) };
+        if r < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return ConfirmResult::Unknown;
+        }
+        if r == 0 {
+            return ConfirmResult::Unknown; // timeout
+        }
+        let mut buf = [0u8; 1];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return ConfirmResult::Unknown;
+        }
+        if n == 0 {
+            return ConfirmResult::Eof;
+        }
+        return ConfirmResult::Confirmed;
+    }
 }

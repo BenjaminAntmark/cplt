@@ -22,10 +22,29 @@ mod macos_tests {
             .unwrap_or(false)
     }
 
+    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
+    /// capability must FAIL the test rather than silently skip. Mirrors the Linux
+    /// `require_sandbox_enforced()` in `integration_linux.rs`: a `sandbox-exec`
+    /// regression on the macOS runner turns the job red instead of leaving CI
+    /// green while nothing is enforced. Default (unset) behaviour is unchanged for
+    /// local dev / nested-sandbox runs.
+    fn require_sandbox_enforced() -> bool {
+        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
+    }
+
     /// Skip guard — call at the top of tests that invoke sandbox-exec.
+    ///
+    /// Under `CPLT_TEST_REQUIRE_SANDBOX=1` the skip branch panics instead, so a
+    /// missing/broken `sandbox-exec` on the CI runner turns the job red.
     macro_rules! require_sandbox {
         () => {
             if !sandbox_exec_available() {
+                if require_sandbox_enforced() {
+                    panic!(
+                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
+                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
+                    );
+                }
                 eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
                 return;
             }
@@ -372,23 +391,27 @@ mod macos_tests {
             home_dir: home,
             extra_read: &[],
             extra_write: &[],
+            allow_socket: &[],
             extra_deny: &[],
             existing_home_tool_dirs: None,
             existing_app_dirs: None,
             extra_ports: &[],
             localhost_ports: &[],
             proxy_port: None,
+            proxy_forced: false,
             allow_env_files: false,
             allow_localhost_any: false,
             scratch_dir: None,
             allow_tmp_exec: false,
             copilot_install_dir: None,
             java_home: None,
+            dotnet_root: None,
             git_hooks_path: None,
             git_common_dir: None,
             allow_gpg_signing: false,
             deny_clipboard: false,
             allow_jvm_attach: false,
+            allow_msbuild: false,
             allow_docker: false,
             electron_app_dir: None,
             agent: cplt::agent::Agent::Copilot,
@@ -397,6 +420,66 @@ mod macos_tests {
             allow_cache_exec_any: false,
             allow_browser: false,
         }
+    }
+
+    #[test]
+    fn real_profile_allows_local_git_config_and_global_ignore() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp_home.path()).unwrap();
+        let local_config = home.join(".gitconfig.local");
+        let global_ignore = home.join(".gitignore_global");
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[include]\npath = {}\n", local_config.display()),
+        )
+        .unwrap();
+        fs::write(
+            &local_config,
+            format!(
+                "[user]\nname = cplt-test-user\n[core]\nexcludesFile = {}\n",
+                global_ignore.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&global_ignore, "ignored-by-cplt-test\n").unwrap();
+
+        let opts = default_opts(&project, &home);
+        let profile = write_real_profile(&opts);
+        let read_config_cmd = format!("cat '{}' 2>&1", local_config.display());
+        let (config_output, config_success) = run_sandboxed(&profile, &read_config_cmd);
+        let read_ignore_cmd = format!("cat '{}' 2>&1", global_ignore.display());
+        let (ignore_output, ignore_success) = run_sandboxed(&profile, &read_ignore_cmd);
+        let write_cmd = format!(
+            "echo injected >> '{}' 2>&1; echo EXIT:$?",
+            local_config.display()
+        );
+        let (write_output, _) = run_sandboxed(&profile, &write_cmd);
+        let write_ignore_cmd = format!(
+            "echo injected >> '{}' 2>&1; echo EXIT:$?",
+            global_ignore.display()
+        );
+        let (write_ignore_output, _) = run_sandboxed(&profile, &write_ignore_cmd);
+
+        fs::remove_file(&profile).ok();
+        assert!(
+            config_success && config_output.contains("cplt-test-user"),
+            "~/.gitconfig.local should be readable: {config_output}"
+        );
+        assert!(
+            ignore_success && ignore_output.contains("ignored-by-cplt-test"),
+            "git's conventional global ignore file should be readable: {ignore_output}"
+        );
+        assert!(
+            write_output.contains("Operation not permitted") || write_output.contains("EXIT:1"),
+            "~/.gitconfig.local must remain read-only: {write_output}"
+        );
+        assert!(
+            write_ignore_output.contains("Operation not permitted")
+                || write_ignore_output.contains("EXIT:1"),
+            "~/.gitignore_global must remain read-only: {write_ignore_output}"
+        );
     }
 
     // ── Git persistence prevention ────────────────────────────────
@@ -662,6 +745,35 @@ mod macos_tests {
     }
 
     #[test]
+    fn real_profile_blocks_env_file_symlink_read() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let tmp = project.join(format!(".cplt-envsymtest-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join(".env"), "SECRET=hunter2\n").unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        let home = home_dir();
+
+        // Create symlink innocuous-name -> .env
+        let env_path = tmp.join(".env");
+        let link_path = tmp.join("innocuous-name");
+        std::os::unix::fs::symlink(&env_path, &link_path).unwrap();
+
+        let opts = default_opts(&tmp, &home);
+        let profile = write_real_profile(&opts);
+
+        let cmd = format!("cat '{}' 2>&1; echo EXIT:$?", link_path.display());
+        let (output, _) = run_sandboxed(&profile, &cmd);
+
+        fs::remove_dir_all(&tmp).ok();
+        fs::remove_file(&profile).ok();
+        assert!(
+            output.contains("Operation not permitted") || output.contains("EXIT:1"),
+            "symlink to .env should be blocked by default, got: {output}"
+        );
+    }
+
+    #[test]
     fn real_profile_blocks_env_file_delete() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
@@ -765,6 +877,84 @@ mod macos_tests {
         assert!(
             output.contains("Operation not permitted") || output.contains("EXIT:1"),
             "~/.npmrc should be blocked, got: {output}"
+        );
+    }
+
+    // ── Credential-dir read denial (planted secrets in a temp HOME) ──
+    //
+    // #126 Tier 1a: the older `sandbox_blocks_ssh_read`/`_aws`/... tests build a
+    // HAND-WRITTEN SBPL profile and self-skip whenever ~/.ssh etc. are absent
+    // (always true on a fresh CI runner), so dropping a credential deny from
+    // cplt's REAL profile shipped green. This test closes that gap:
+    //   • it points `home_dir` at a throwaway temp HOME and PLANTS fake secrets,
+    //   • it generates cplt's REAL profile via `generate_profile` (write_real_profile),
+    //   • it asserts each planted secret read is DENIED at the kernel level and the
+    //     sentinel contents never leak, with an allowed project-file read as a
+    //     positive control.
+    //
+    // Crucially it is NOT vacuous: `.m2/settings.xml` and `.gradle/gradle.properties`
+    // sit UNDER the broad `~/.m2` / `~/.gradle` tool-dir read allows (DENIED_HOME_SUBPATHS),
+    // so if the credential deny is removed from `emit_deny_rules` — or reordered
+    // before its allow — those reads succeed and this test turns red.
+    #[test]
+    fn real_profile_blocks_planted_credentials_in_temp_home() {
+        require_sandbox!();
+
+        // Positive control lives in the REAL project dir (allowed for read).
+        let project = fs::canonicalize(".").unwrap();
+
+        // Throwaway HOME with planted secrets — never touches the developer's real ~.
+        let home = std::env::temp_dir().join(format!("cplt-credhome-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+
+        // (relative path under HOME, sentinel contents). The `.ssh`/`.aws` entries
+        // cover the hard-denied dotfiles; `.m2`/`.gradle` cover credential files that
+        // live inside otherwise-allowed tool dirs (the real last-match-wins case).
+        let planted: &[(&str, &str)] = &[
+            (".ssh/id_rsa", "SENTINEL_SSH_PRIVATE_KEY_c0ffee"),
+            (".aws/credentials", "SENTINEL_AWS_SECRET_deadbeef"),
+            (".m2/settings.xml", "SENTINEL_M2_REGISTRY_PASSWORD_1234"),
+            (".gradle/gradle.properties", "SENTINEL_GRADLE_TOKEN_5678"),
+        ];
+        for (rel, contents) in planted {
+            let path = home.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+        }
+
+        let home = fs::canonicalize(&home).unwrap();
+        let opts = default_opts(&project, &home);
+        let profile = write_real_profile(&opts);
+
+        // Every planted secret must be unreadable AND its sentinel must never leak.
+        let mut failures: Vec<String> = Vec::new();
+        for (rel, sentinel) in planted {
+            let secret = home.join(rel);
+            let cmd = format!("cat '{}' 2>&1; echo EXIT:$?", secret.display());
+            let (output, _) = run_sandboxed(&profile, &cmd);
+            let denied = output.contains("Operation not permitted") || output.contains("EXIT:1");
+            let leaked = output.contains(sentinel);
+            if !denied || leaked {
+                failures.push(format!(
+                    "{rel}: denied={denied} leaked={leaked} output={output:?}"
+                ));
+            }
+        }
+
+        // Positive control: an allowed project file must still be readable.
+        let (ctrl_out, ctrl_ok) = run_sandboxed(&profile, "cat Cargo.toml | head -1");
+
+        fs::remove_dir_all(&home).ok();
+        fs::remove_file(&profile).ok();
+
+        assert!(
+            failures.is_empty(),
+            "cplt's real profile must DENY planted credential reads: {failures:?}"
+        );
+        assert!(
+            ctrl_ok && ctrl_out.contains("[package]"),
+            "positive control: allowed project file must be readable, got: {ctrl_out}"
         );
     }
 
@@ -1168,6 +1358,88 @@ t.join(2)
     }
 
     #[test]
+    fn real_profile_allows_msbuild_socket_in_tmp() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let mut opts = default_opts(&project, &home);
+        opts.allow_msbuild = true;
+        let profile = write_real_profile(&opts);
+
+        // Simulate MSBuild worker-node IPC: bind+connect a MSBuild<pid> socket
+        let cmd = r#"python3 -c "
+import socket, os, threading, time
+SOCK = '/tmp/MSBuild99999'
+try: os.unlink(SOCK)
+except: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(SOCK)
+s.listen(1)
+s.settimeout(3)
+def accept():
+    try:
+        c,_ = s.accept()
+        c.send(b'OK')
+        c.close()
+    except: pass
+t = threading.Thread(target=accept)
+t.start()
+time.sleep(0.2)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect(SOCK)
+print(c.recv(10).decode())
+c.close()
+s.close()
+os.unlink(SOCK)
+t.join(2)
+""#;
+        let (output, _) = run_sandboxed(&profile, cmd);
+
+        fs::remove_file(&profile).ok();
+        assert!(
+            output.contains("OK"),
+            "MSBuild socket (MSBuild<pid>) should be allowed, got: {output}"
+        );
+    }
+
+    #[test]
+    fn real_profile_blocks_msbuild_socket_without_flag() {
+        require_sandbox!();
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let opts = default_opts(&project, &home);
+        let profile = write_real_profile(&opts);
+
+        // Without --allow-msbuild, binding a MSBuild<pid> socket must be denied.
+        let cmd = r#"python3 -c "
+import socket, os
+SOCK = '/tmp/MSBuild88888'
+try: os.unlink(SOCK)
+except: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.bind(SOCK)
+    print('EXPOSED')
+except PermissionError:
+    print('BLOCKED')
+except OSError as e:
+    if e.errno == 1:
+        print('BLOCKED')
+    else:
+        print(f'ERROR:{e}')
+finally:
+    s.close()
+""#;
+        let (output, _) = run_sandboxed(&profile, cmd);
+
+        fs::remove_file(&profile).ok();
+        assert!(
+            output.contains("BLOCKED") || output.contains("Operation not permitted"),
+            "MSBuild socket must be blocked without --allow-msbuild, got: {output}"
+        );
+    }
+
+    #[test]
     fn real_profile_blocks_ssh_agent_socket() {
         require_sandbox!();
         let project = fs::canonicalize(".").unwrap();
@@ -1505,5 +1777,89 @@ except Exception as e:
         );
 
         let _ = fs::remove_file(&profile);
+    }
+
+    // ── Proxy-forced networking (#53) ─────────────────────────────
+    //
+    // `--proxy-forced` makes the CONNECT proxy mandatory and, on macOS, pins the
+    // SBPL `network-outbound` rule to `localhost:{proxy_port}` while dropping the
+    // default `*:443` allowance. Unlike Landlock (port-based), SBPL can pin to
+    // localhost, so macOS gets full enforcement with no residual.
+
+    /// Positive + negative in one profile: the generated SBPL profile with
+    /// `proxy_forced = true` and a concrete `proxy_port` must (a) pin outbound to
+    /// `localhost:{proxy_port}` and (b) NOT allow direct `*:443` egress.
+    ///
+    /// This inspects the REAL profile via `generate_profile` (the same path the
+    /// other `real_profile_*` tests use) rather than `--print-profile`, on
+    /// purpose: `--print-profile` never starts the proxy, so `proxy_port` is
+    /// `None` there and the `localhost:{port}` pin can never appear — asserting
+    /// the pin against `--print-profile` output would be a false premise. Setting
+    /// a concrete `proxy_port` here is the honest way to observe the pin. No
+    /// `require_sandbox!` guard: this is pure profile-string generation and does
+    /// not invoke `sandbox-exec`.
+    #[test]
+    fn real_profile_proxy_forced_pins_localhost_and_drops_443() {
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let mut opts = default_opts(&project, &home);
+        opts.proxy_forced = true;
+        opts.proxy_port = Some(45123);
+        let profile = generate_profile(&opts);
+
+        assert!(
+            profile.contains("(allow network-outbound (remote ip \"localhost:45123\"))"),
+            "proxy-forced profile must pin outbound to localhost:45123, got:\n{profile}"
+        );
+        assert!(
+            !profile.contains("\"*:443\""),
+            "proxy-forced profile must NOT allow direct *:443 egress, got:\n{profile}"
+        );
+    }
+
+    /// Contrast control that keeps the negative assertion above meaningful: the
+    /// DEFAULT profile (proxy_forced = false) DOES allow `*:443`. Without this,
+    /// "profile lacks *:443" could pass vacuously if the rule were renamed or
+    /// removed for unrelated reasons.
+    #[test]
+    fn real_profile_default_allows_wildcard_443() {
+        let project = fs::canonicalize(".").unwrap();
+        let home = home_dir();
+        let opts = default_opts(&project, &home);
+        let profile = generate_profile(&opts);
+
+        assert!(
+            profile.contains("\"*:443\""),
+            "default (non-proxy-forced) profile must allow *:443, got:\n{profile}"
+        );
+    }
+
+    /// Binary-level smoke: `cplt --proxy-forced --print-profile` must not emit a
+    /// direct `*:443` allowance. NOTE (coverage limit): `--print-profile` does
+    /// NOT start the proxy, so `proxy_port` is `None` and the
+    /// `localhost:{port}` pin cannot appear in this output — that positive is
+    /// covered by `real_profile_proxy_forced_pins_localhost_and_drops_443`, which
+    /// sets a concrete port. Asserting the pin here would be a false premise, so
+    /// this test only checks the `*:443` drop.
+    #[test]
+    fn binary_print_profile_proxy_forced_drops_443() {
+        // No require_sandbox!(): `--print-profile` only generates and prints the
+        // SBPL text; it never invokes sandbox-exec, so it runs even when nested.
+        let project = fs::canonicalize(".").unwrap();
+        let output = Command::new(binary_path())
+            .args([
+                "--proxy-forced",
+                "--print-profile",
+                "--project-dir",
+                &project.to_string_lossy(),
+            ])
+            .env("HOME", home_dir())
+            .output()
+            .expect("Failed to run cplt --print-profile");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("\"*:443\""),
+            "`--proxy-forced --print-profile` must not allow direct *:443 egress, got:\n{stdout}"
+        );
     }
 }

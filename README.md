@@ -9,7 +9,7 @@
 **Kernel-enforced sandbox for AI coding agents.** Wraps GitHub Copilot CLI, OpenCode, Gemini CLI, Antigravity CLI, Pi, or any shell so agents can write code but cannot steal credentials, push to main, merge PRs, or exfiltrate secrets.
 
 - **macOS**: Apple Seatbelt/SBPL via `sandbox-exec`
-- **Linux**: Landlock LSM + seccomp-BPF (kernel 5.13+; full network filtering on 6.7+)
+- **Linux**: Landlock LSM + seccomp-BPF + optional Bubblewrap namespace isolation (kernel 5.13+; full network filtering on 6.7+)
 
 ![cplt banner](./assets/cplt.png)
 
@@ -50,11 +50,14 @@ cplt doctor                 # check your environment
 cplt -- -p "fix the tests"  # run Copilot in sandbox
 ```
 
-Other agents:
+Other agents and sandbox commands:
 ```bash
 cplt --agent opencode                       # OpenCode (Copilot subscription)
 cplt --agent opencode --pass-env ANTHROPIC_API_KEY  # third-party provider
-cplt --agent shell                          # sandboxed shell (no AI)
+cplt --agent shell                          # interactive sandboxed shell (no AI)
+cplt exec -- npm install                    # sandbox any command directly
+cplt exec -c "npm install && npm test"      # compound commands in sandbox
+alias npm="cplt exec -- npm"               # sandboxed npm for every invocation
 ```
 
 ### Team rollout
@@ -122,7 +125,7 @@ For the full security model, threat analysis, and test strategy, see **[SECURITY
 | Environment handling | Allowlist + hardening env injection | More basic pass-through model |
 | Secret file protection | Deny patterns such as `.env*`, `.pem`, `.key` inside the repo | Primarily directory-scoped access |
 | Repo policy | [`.cplt.toml`](docs/configuration.md#per-repo-configuration-cplttoml) with explicit trust/approval flow | No repo-level policy file |
-| Agent support | Copilot, OpenCode, Gemini CLI, [Antigravity CLI](#antigravity-cli-support), [Pi agent](#pi-agent-support), or shell | Codex only |
+| Agent support | Copilot, OpenCode, Gemini CLI, [Antigravity CLI](#antigravity-cli-support), [Pi agent](#pi-agent-support), [Claude Code](#claude-code-support), or shell | Codex only |
 
 cplt is not stronger everywhere. Codex CLI has Linux namespace isolation today, and it already exposes explicit sandbox modes such as read-only and workspace-write. cplt does not yet have that mode matrix.
 
@@ -163,7 +166,7 @@ That matters most for CLI agents and credential exposure:
 | Network proxy | HTTP CONNECT + domain allow/block | HTTP + SOCKS5 + experimental TLS MITM |
 | SSH git | Blocked at kernel (SSH agent socket denied) | Proxied via SOCKS5 |
 | Package manager scripts | Blocked by default (`npm_config_ignore_scripts`) | Not blocked |
-| Agent support | Copilot, OpenCode, Gemini, Antigravity, Pi, Shell | Claude Code |
+| Agent support | Copilot, OpenCode, Gemini, Antigravity, Pi, Claude Code, Shell | Claude Code |
 | Config | TOML (global + per-repo) | JSON (global only) + `--control-fd` live updates |
 | Library API | ❌ Binary only | ✅ Embeddable TypeScript library |
 
@@ -300,7 +303,18 @@ This is the same pattern used by tools like mise, direnv, and starship.
 cplt [OPTIONS] [-- <AGENT_ARGS>...]
 ```
 
-Everything after `--` is passed directly to the agent process (copilot, opencode, gemini, antigravity, pi, or shell).
+Everything after `--` is passed directly to the agent process (copilot, opencode, gemini, antigravity, pi, claude, or shell).
+
+### Policy presets
+
+Pick a named preset to set a baseline for the five main sandbox toggles with one flag, instead of listing individual flags. Individual flags still override the preset (e.g. `--preset permissive --no-allow-tmp-exec`). Also settable as `[sandbox] preset = "…"` in config. See [Policy presets](docs/configuration.md#policy-presets).
+
+| Flag                       | What it does                                                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `--preset strict`          | Full network lockdown: all five toggles off **and** enables `gh_guard`, `git_guard`, `proxy.forced` (forced-proxy egress), and `proxy.default_allowlist` (fail-closed domain allowlist). Escape hatch: `--allow-all-domains` disables just the allowlist. |
+| `--preset standard`        | Current defaults (all five off, scratch dir stays on). Equivalent to passing no preset.                                          |
+| `--preset permissive`      | Turns on `allow_localhost_any`, `allow_tmp_exec`, and `allow_lifecycle_scripts`.                                                 |
+| `--preset full-trust`      | ⚠️ **Dangerous.** Turns on all five (adds `allow_env_files` and `allow_docker`).                                                 |
 
 ### File access
 
@@ -311,6 +325,7 @@ The project directory is the primary writable workspace, plus a narrow allowlist
 | `-d, --project-dir <DIR>`  | Which directory Copilot can work in. Defaults to the current git repo root.                                                                       |
 | `--allow-read <PATH>`      | Let Copilot read (read-only) files outside the project (e.g. shared libraries, docs). Can be repeated.                                            |
 | `--allow-write <PATH>`     | Let Copilot read AND write outside the project. Use carefully. Can be repeated.                                                                   |
+| `--allow-socket <PATH>`    | Allow the agent to access a Unix domain socket path (e.g. custom LSP daemon, database socket). Can be repeated.                                   |
 | `--deny-path <PATH>`       | Block a path that would otherwise be allowed. Deny always wins. Can be repeated.                                                                  |
 | `--allow-port <PORT>`      | Allow outbound TCP on an extra port (default: only 443). Can be repeated.                                                                         |
 | `--allow-localhost <PORT>` | Allow outbound to `localhost` on a specific port (localhost is blocked by default). Use for MCP servers or dev servers. Can be repeated.          |
@@ -331,6 +346,7 @@ By default, `cplt` sanitizes the child environment — only safe variables pass 
 | Copilot config    | `COPILOT_DEBUG`, `COPILOT_*`                                               | Prefix allowlist                        |
 | Language runtimes | `NODE_*`, `GOPATH`, `CARGO_HOME`, `JAVA_HOME`, `VIRTUAL_ENV`, `PYTHONPATH` | Explicit allowlist                      |
 | Tool managers     | `NVM_*`, `FNM_*`, `PYENV_*`, `MISE_*`, `SDKMAN_*`, `COREPACK_*`, `YARN_*`  | Prefix allowlist                        |
+| OpenTelemetry     | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*` | Prefix allowlist (`OTEL_EXPORTER_OTLP_HEADERS` may carry opt-in auth) |
 | XDG dirs          | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`     | Explicit allowlist                      |
 
 **Prefix allowlist with secret-suffix protection:** Variables matching allowed prefixes (e.g. `COPILOT_*`, `YARN_*`) are passed through *unless* they end with a secret-bearing suffix: `_TOKEN`, `_AUTH`, `_SECRET`, `_SECRET_KEY`, `_KEY`, `_PASSWORD`, or `_CREDENTIALS`. For example, `COPILOT_DEBUG` passes through but `COPILOT_API_KEY` is blocked.
@@ -344,6 +360,7 @@ By default, `cplt` sanitizes the child environment — only safe variables pass 
 | `--allow-lifecycle-scripts` | Allow npm/yarn/pnpm lifecycle scripts (postinstall hooks) to run. Blocked by default. Use when `npm install` needs postinstall hooks.         |
 | `--allow-gpg-signing`       | Allow GPG commit/tag signing inside the sandbox. Grants read-only access to public keyring and GPG agent socket (private keys stay denied). See [GPG signing](docs/known-impacts.md#gpg-commit-signing). |
 | `--allow-jvm-attach`        | Allow JVM Attach API unix sockets in `/tmp`. Needed for MockK inline mocking, Mockito inline agents, ByteBuddy. See [JVM Attach API](docs/known-impacts.md#jvm-attach-api). |
+| `--allow-msbuild`           | Allow MSBuild worker-node unix sockets in `/tmp`. Needed for `dotnet build`. Does not enable the persistent MSBuild Server. See [MSBuild worker-node IPC](docs/known-impacts.md#msbuild-worker-node-ipc). |
 | `--no-scratch-dir`          | Disable the per-session scratch directory (on by default). TMPDIR will not be redirected.                                                    |
 | `--scratch-dir`             | Explicitly enable per-session scratch directory (already the default). Useful to override `scratch_dir = false` in config.                   |
 | `--allow-tmp-exec`          | ⚠️ **Dangerous.** Allow exec from system temp dirs (`/private/tmp`, `/private/var/folders`). Prefer scratch dir.                             |
@@ -415,11 +432,13 @@ cplt config set proxy.log_file "~/.config/cplt/proxy.log"
 | --------------------------- | ------------------------------------------------------------------------------------------------ |
 | `--with-proxy`              | Explicitly enable the proxy (no-op when proxy is already on by default).                         |
 | `--no-proxy`                | Disable the proxy for this run.                                                                  |
+| `--proxy-forced` / `--no-proxy-forced` | Force **all** egress through the proxy (opt-in, off by default): restrict kernel egress to the proxy port so raw sockets / `env -u HTTPS_PROXY` can't bypass it. Fails closed; conflicts with `--no-proxy`. macOS pins to `localhost:<proxy_port>` (full); Linux blocks direct `:443` but has a port-based residual until [#114](https://github.com/navikt/cplt/issues/114). See [docs/proxy.md](docs/proxy.md#proxy-forced-mode). |
 | `--proxy-port <PORT>`       | Which port the proxy listens on (default: 0, OS-assigned ephemeral).                             |
 | `--blocked-domains <FILE>`  | Domains to block, one per line. Re-read every ~5s (edit live, changes take effect within seconds). |
 | `--allowed-domains <FILE>`  | Domains to allow — only listed domains can connect. Validated at startup (fail-closed); re-read every 5s.  |
 | `--proxy-log <FILE>`        | Append a line per connection to this file for post-session audit.                                |
 | `--proxy-log-level <LEVEL>` | Stderr verbosity: `none` (default/silent), `error`, `blocked`, or `all`. The audit log file always records everything. |
+| `--proxy-timeout <SECONDS>` | Proxy read/write timeout in seconds (default: 60). Increase for long-running requests. |
 | `--allow-private-domain <DOMAIN>` | Allow connections to this domain even if it resolves to a private/internal IP. Use for corporate intranet services (e.g. internal MCP servers). Suffix matching: `intern.nav.no` covers all subdomains. Can be repeated. |
 
 </details>
@@ -443,9 +462,9 @@ cplt config set proxy.log_file "~/.config/cplt/proxy.log"
 | `--no-quiet`      | Override `sandbox.quiet = true` — show the startup summary even when quiet is configured.                                                              |
 | `--init-config`   | Create a starter config file at `~/.config/cplt/config.toml` and exit.                                                                                 |
 
-### Copilot session flags
+### Session flags
 
-These flags are forwarded directly to the copilot process for convenience — no `--` separator needed.
+These flags are translated into the agent's native session flags for convenience — no `--` separator needed.
 
 | Flag                 | What it does                                                                                      |
 | -------------------- | ------------------------------------------------------------------------------------------------- |
@@ -453,6 +472,18 @@ These flags are forwarded directly to the copilot process for convenience — no
 | `--continue`         | Resume the most recent session in the current directory.                                          |
 | `--remote`           | Enable remote control — monitor and steer the session from GitHub.com or mobile.                  |
 | `--name SESSION`     | Name the session for later resumption with `--resume=NAME`.                                       |
+
+`--continue` and `--resume` are also mapped for OpenCode and Antigravity:
+
+| cplt flag       | Copilot         | OpenCode         | Antigravity (`agy`)     |
+| --------------- | --------------- | ---------------- | ----------------------- |
+| `--continue`    | `--continue`    | `--continue`     | `--continue`            |
+| `--resume`      | `--resume`      | `--continue`¹    | `--continue`¹           |
+| `--resume=ID`   | `--resume=ID`   | `--session ID`   | `--conversation ID`     |
+| `--remote`      | `--remote`      | — (ignored)      | — (ignored)             |
+| `--name NAME`   | `--name NAME`   | — (ignored)      | — (ignored)             |
+
+¹ OpenCode and Antigravity have no interactive session picker, so a bare `--resume` maps to "continue last session". Auto-resume (injecting a session flag when invoked with no args) applies only to Copilot and Gemini.
 
 You can combine these with cplt sandbox flags and `--` pass-through args:
 
@@ -488,7 +519,7 @@ cplt --agent opencode --pass-env OPENAI_API_KEY --pass-env OPENAI_ORG_ID
 - OpenCode config (`~/.config/opencode/`) is read-only in the sandbox
 - OpenCode data (`~/.local/share/opencode/`) is writable but execution is denied (write+exec prevention)
 - Keychain access is disabled (OpenCode uses its own auth file, not macOS Keychain)
-- `--resume`, `--continue`, `--remote`, `--name` flags are Copilot-specific and ignored for OpenCode
+- `--continue` and `--resume[=ID]` are mapped to OpenCode's `--continue` / `--session ID`; `--remote` and `--name` are ignored
 
 ### Gemini CLI support
 
@@ -524,7 +555,7 @@ cplt config set sandbox.agent antigravity
 - Antigravity config (`~/.gemini/config/`) and runtime data (`~/.gemini/antigravity-cli/`) are writable in the sandbox
 - Keychain access is enabled (used by OAuth/keyring-based auth)
 - OAuth browser flow requires `--allow-browser` for first-time login
-- `--resume`, `--continue`, `--remote`, `--name` flags are Copilot-specific and ignored for Antigravity
+- `--continue` and `--resume[=ID]` are mapped to Antigravity's `--continue` / `--conversation ID`; `--remote` and `--name` are ignored
 
 ### Pi agent support
 
@@ -548,6 +579,29 @@ cplt config set sandbox.agent pi
 - Pi managed binaries (`~/.pi/agent/bin/`) have process-exec permission (for bundled `fd`, `rg`)
 - Keychain access is disabled
 
+### Claude Code support
+
+cplt can sandbox [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`@anthropic-ai/claude-code`, binary `claude`).
+
+```bash
+# Run Claude Code (must be explicit — not auto-detected)
+cplt --agent claude
+
+# API-key / enterprise routing instead of the subscription OAuth flow
+cplt --agent claude --pass-env ANTHROPIC_API_KEY
+
+# Set Claude Code as your default agent
+cplt config set sandbox.agent claude
+```
+
+**Security notes for Claude Code:**
+- **Not auto-detected**: select explicitly with `--agent claude` (aliases `cc`, `claude-code`) or set `sandbox.agent = "claude"` in config
+- **Subscription auth works out of the box**: the OAuth token lives in `~/.claude` (`.credentials.json` on Linux) or the macOS Keychain — both are exposed in the sandbox, so no env var is needed and cplt does not nag about API keys
+- **API keys are opt-in**: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), and Bedrock/Vertex routing vars (`CLAUDE_CODE_USE_BEDROCK`, `AWS_BEARER_TOKEN_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`) must be passed via `--pass-env`
+- Claude Code config (`~/.claude/`) and top-level config (`~/.claude.json`) are writable in the sandbox
+- **`CLAUDE_CONFIG_DIR` is honored**: if set, cplt grants that directory instead of `~/.claude` and passes the variable through, so a relocated config root keeps working
+- **Auto-update is disabled** (`DISABLE_AUTOUPDATER=1`) — Claude Code has no `--no-auto-update` flag, and self-updating inside the sandbox is both a persistence vector and would fail against read-only install paths
+
 ### Shell mode
 
 Run a plain sandboxed shell — no AI agent, same security restrictions. Useful for testing build tools, debugging sandbox issues, or working in a secure environment manually.
@@ -556,14 +610,43 @@ Run a plain sandboxed shell — no AI agent, same security restrictions. Useful 
 # Interactive sandboxed shell (uses $SHELL — fish, zsh, bash)
 cplt --agent shell
 
-# Run a single command inside the sandbox
-cplt --agent shell -- -c 'go test ./...'
-
 # Inspect what's allowed without entering the shell
 cplt --agent shell --print-profile
 ```
 
 The sandbox applies the same deny-by-default rules — filesystem isolation, network restrictions, env sanitization. Shell config directories (fish variables/history, zsh history) are writable.
+
+> **Tip:** To run a single command non-interactively, use [`cplt exec`](#exec-mode) — it is cleaner for scripting and shell aliases than `cplt --agent shell -- -c 'cmd'`.
+
+### Exec mode
+
+<a id="exec-mode"></a>
+
+Run any command inside the sandbox without starting an AI agent. Clean for scripting, piping, and shell aliases — no startup banner, no confirmation prompt.
+
+```bash
+# Sandbox a single command
+cplt exec -- npm install
+cplt exec -- make build
+cplt exec -- go test ./...
+
+# Compound commands via $SHELL -c
+cplt exec -c "npm install && npm test"
+
+# Pass sandbox flags as usual
+cplt exec --allow-lifecycle-scripts -- npm install
+cplt exec --project-dir /path/to/repo -- make build
+cplt exec --with-proxy -- curl https://example.com
+
+# Shell aliases for sandboxed tools
+alias npm="cplt exec -- npm"
+alias node="cplt exec -- node"
+alias python="cplt exec -- python"
+```
+
+All top-level `cplt` flags apply: `--project-dir`, `--allow-read`, `--deny-path`, `--with-proxy`, `--pass-env`, etc.
+
+Use `--no-quiet` to see the full sandbox configuration summary before the command runs.
 
 ### Examples
 
@@ -638,7 +721,8 @@ cplt --pass-env ANTHROPIC_API_KEY
 cplt --agent shell
 
 # Run a one-off command in the sandbox
-cplt --agent shell -- -c 'npm test'
+cplt exec -- npm test
+cplt exec -c "npm install && npm test"
 ```
 
 ## Configuration
@@ -646,6 +730,9 @@ cplt --agent shell -- -c 'npm test'
 cplt is configured at two levels: **global** (developer preferences) and **per-repo** (team policy).
 
 ```bash
+# Browse and change settings interactively
+cplt settings
+
 # Set global preferences
 cplt config set sandbox.quiet true
 cplt config set proxy.blocked_domains "~/.config/cplt/blocked-domains.txt"
@@ -661,6 +748,12 @@ cplt config show      # show effective config (file + defaults)
 cplt config explain   # list all keys with descriptions
 ```
 
+`cplt settings` is the interactive editor: it has **Effective**, **Global**, and
+**Repository** views, search, staged changes, and an explicit confirmation before
+saving security-sensitive values. `cplt config` remains the stable non-interactive
+interface for scripts and CI. Repository proposals are still committed and approved
+separately with `cplt trust`; the editor never commits or auto-approves them.
+
 **Precedence** (highest to lowest):
 
 1. CLI flags
@@ -668,6 +761,17 @@ cplt config explain   # list all keys with descriptions
 3. Built-in defaults
 
 Per-repo config (`.cplt.toml`) operates as a separate layer: `[deny]` tightens unconditionally, and approved permissions are **additive only** — they can enable features but cannot disable anything set by CLI or global config.
+
+#### Global-only settings
+
+These keys stay in `~/.config/cplt/config.toml` and are rejected from
+`.cplt.toml` because they are machine-specific or local preferences:
+
+`sandbox.agent`, `sandbox.quiet`, `sandbox.yes`, `sandbox.validate`,
+`sandbox.scratch_dir`, `sandbox.pass_env`, `sandbox.inherit_env`,
+`sandbox.allow_cache_exec`, `sandbox.allow_cache_exec_any`, `proxy.enabled`,
+`proxy.port`, `proxy.log_file`, `proxy.log_level`, `proxy.blocked_domains`,
+`proxy.allowed_domains`, and all `[gh_guard]`, `[git_guard]`, and `[audit]` keys
 
 ### Per-repo configuration (`.cplt.toml`)
 
@@ -687,6 +791,7 @@ allow_docker = true
 [propose.allow]
 ports = [5432]
 localhost = [3000]
+socket = ["/var/run/docker.sock"]
 ```
 
 - **`[deny]`** — applied automatically (can only tighten, never weaken)
@@ -800,6 +905,7 @@ The sandbox blocks some workflows by design. Common issues and fixes:
 | SSH blocked | Use HTTPS remotes instead |
 | GPG signing disabled | `cplt config set sandbox.allow_gpg_signing true` |
 | JVM MockK/Mockito fails | `cplt config set sandbox.allow_jvm_attach true` |
+| `dotnet build` MSBuild worker nodes blocked | `cplt config set sandbox.allow_msbuild true` |
 | Private registry creds blocked | `cplt config set allow.read "~/.m2/settings.xml"` |
 
 📖 **Full details with tables and troubleshooting:** [docs/known-impacts.md](docs/known-impacts.md)
@@ -812,8 +918,10 @@ The proxy is **on by default** — logs and filters all outbound connections. Fe
 - **Domain blocking** — block exfiltration infrastructure (paste sites, webhooks)
 - **Domain allowlisting** — restrict to known-safe domains only
 - **Audit log** — persistent file log for post-session review
+- **Proxy-forced mode** (opt-in) — restrict kernel egress to the proxy port so the proxy can't be bypassed. Full enforcement on macOS; Linux blocks direct `:443` with a port-based residual until [#114](https://github.com/navikt/cplt/issues/114)
 
 ```bash
+cplt --proxy-forced -- -p "fix tests"                # force all egress through the proxy
 cplt --no-proxy -- -p "fix tests"                    # disable for one run
 cplt --blocked-domains blocked-domains.txt -- -p "x"  # block known-bad domains
 cplt --allowed-domains allowed-domains.txt -- -p "x"  # allowlist mode
@@ -910,12 +1018,12 @@ cplt config explain sandbox.scratch_dir
 
 ### Cache exec (Playwright, pnpm dlx, etc.)
 
-Some tools unpack and execute binaries directly from `~/Library/Caches`, which is exec-blocked by default:
+Some tools unpack and execute binaries directly from `~/Library/Caches` (macOS) / `~/.cache` (Linux), which is exec-blocked by default:
 
 | Tool | Cache path | Fix |
 |---|---|---|
-| Playwright (browsers) | `~/Library/Caches/ms-playwright/` | `cplt config set sandbox.allow_cache_exec ms-playwright` |
-| pnpm dlx | `~/Library/Caches/pnpm/dlx/` | `cplt config set sandbox.allow_cache_exec pnpm/dlx` |
+| Playwright (browsers) | `~/Library/Caches/ms-playwright/` · `~/.cache/ms-playwright/` | `cplt config set sandbox.allow_cache_exec ms-playwright` |
+| pnpm dlx | `~/Library/Caches/pnpm/dlx/` · `~/.cache/pnpm/dlx/` | `cplt config set sandbox.allow_cache_exec pnpm/dlx` |
 
 **Fix:**
 
@@ -926,7 +1034,13 @@ cplt config set sandbox.allow_cache_exec pnpm/dlx
 
 Or for a single run: `cplt --allow-cache-exec ms-playwright --allow-cache-exec pnpm/dlx`
 
-`--allow-cache-exec-any` opens exec for all of `~/Library/Caches` — use only as a last resort.
+> **Playwright on Linux:** run Chromium with its own sandbox disabled
+> (`chromiumSandbox: false` in `playwright.config`, or launch with `--no-sandbox`).
+> cplt's Landlock + seccomp is the enforcing boundary, and the seccomp filter
+> blocks the `unshare`/`setns` syscalls that Chromium's nested namespace sandbox
+> needs. This is the standard way to run Chromium inside another sandbox.
+
+`--allow-cache-exec-any` opens exec for the entire cache tree (`~/Library/Caches` on macOS, `~/.cache` on Linux) — use only as a last resort.
 
 ### Localhost blocking
 
@@ -1059,7 +1173,7 @@ Certain git operations are blocked to prevent persistence attacks that survive t
 | `git fetch/pull/push` (HTTPS)      | ✅ Works     | Port 443 allowed, credentials via `gh` credential helper          |
 | `git fetch/pull/push` (SSH)        | ❌ Blocked   | SSH agent socket denied — use HTTPS                               |
 | `git config` (local)               | ❌ Blocked   | `.git/config` is write-protected (prevents `url.*.insteadOf` hijacking) |
-| `git config --global`              | ❌ Blocked   | `~/.gitconfig` is read-only                                      |
+| `git config --global`              | ❌ Blocked   | Git config and `~/.gitignore_global` are read-only                 |
 | `git remote set-url`               | ❌ Blocked   | Writes to `.git/config`                                           |
 | `git submodule add`                | ❌ Blocked   | `.gitmodules` is write-protected (supply chain vector)            |
 | Creating git hooks                 | ❌ Blocked   | `.git/hooks/` is write-protected (hooks run unsandboxed)          |
@@ -1164,6 +1278,30 @@ cplt config set sandbox.allow_jvm_attach true
 
 **Security note:** This opens a narrow IPC channel for `.java_pid*`-named sockets only. SSH agent access (`SSH_AUTH_SOCK`) is NOT exposed — on macOS it lives at `/private/tmp/com.apple.launchd.*/Listeners` which does not match the pattern.
 
+### MSBuild worker-node IPC
+
+`dotnet build` forks out-of-proc **worker nodes** that talk back to the client over a Unix domain socket at `/tmp/MSBuild<PID>` — which the sandbox blocks by default.
+
+Enable it with `--allow-msbuild`:
+
+```bash
+cplt --allow-msbuild -- -p "run the build"
+```
+
+Or permanently in config:
+
+```bash
+cplt config set sandbox.allow_msbuild true
+```
+
+**When to enable:**
+
+- Any `dotnet build`/`dotnet test`/`dotnet run` invocation that fails to spin up MSBuild worker nodes inside the sandbox
+
+**How it works:** `--allow-msbuild` only opens the worker-node socket, named `MSBuild<PID>` (see MSBuild's `NamedPipeUtil.GetPlatformSpecificPipeName`). It does **not** enable the separate, persistent **MSBuild Server**, whose socket is named `MSBuildServer-<hash>` and is never matched by this rule. cplt also sets `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1` unconditionally, so `dotnet build` never starts or reuses a persistent server — including one a process outside the sandbox may have already started.
+
+**Security note:** This opens a narrow IPC channel for `MSBuild<PID>`-named sockets only. SSH agent access and all other Unix sockets in `/tmp` (including the persistent MSBuild Server) remain blocked.
+
 ### Port restriction
 
 Only port 443 is allowed by default. Services on other ports need `--allow-port`:
@@ -1211,8 +1349,8 @@ Or for a single run: `cplt --allow-read ~/.m2/settings.xml`
 
 - **Kernel 5.13+ required** — Landlock LSM must be enabled
 - **TCP port filtering requires kernel 6.7+** — older kernels get filesystem-only enforcement
-- **Landlock cannot deny subpaths within allowed paths** — `.env` read/write/delete and `.git/hooks` writes inside the project dir are not kernel-enforced
-- **`--deny-path` has no effect** — Landlock is allowlist-only
+- **Landlock cannot deny subpaths within allowed paths** — `.env` read/write/delete inside the project dir is not kernel-enforced (`.git/hooks` writes are blocked when Bubblewrap is active)
+- **`--deny-path` requires Bubblewrap** — enforced via mount masks when bwrap is active; without it, Landlock is allowlist-only and the deny is warned about instead
 
 📖 **Full details:** [docs/security.md](docs/security.md#limitations)
 

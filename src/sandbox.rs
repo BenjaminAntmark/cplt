@@ -4,7 +4,8 @@
 //!
 //! The sandbox uses different kernel enforcement mechanisms per platform:
 //! - **macOS**: Seatbelt/SBPL via `sandbox-exec`
-//! - **Linux**: Landlock LSM + seccomp-BPF
+//! - **Linux**: Landlock LSM + seccomp-BPF, optionally wrapped in Bubblewrap
+//!   namespace isolation (see `bubblewrap` module for the layering)
 //!
 //! The public API is platform-agnostic:
 //! - [`prepare()`] validates configuration and compiles it into a [`PreparedSandbox`]
@@ -16,6 +17,7 @@
 //! - `profile`: SBPL profile generation (macOS — also compiled cross-platform for testing)
 //! - `exec`: sandbox-exec (macOS) / Landlock+seccomp (Linux) invocation
 //! - `landlock_mod`: Landlock rule generation (cross-platform) and application (Linux)
+//! - `bubblewrap`: optional namespace isolation layer (Linux only)
 //!
 //! # Submodule layout
 //!
@@ -29,6 +31,9 @@ use crate::agent::{Agent, AgentDir};
 #[cfg(target_os = "linux")]
 use crate::ui;
 
+#[cfg(target_os = "linux")]
+#[path = "sandbox_bubblewrap.rs"]
+mod bubblewrap;
 #[path = "sandbox_env.rs"]
 mod env;
 #[path = "sandbox_exec.rs"]
@@ -47,7 +52,8 @@ mod profile;
 pub use policy::{
     AppDir, AppDirKind, DENIED_DOTFILES, DENIED_FILES, DENIED_HOME_SUBPATHS, ENV_ALLOWLIST,
     ENV_PREFIX_ALLOWLIST, HARDENING_ENV_VARS, HOME_TOOL_DIRS, HardeningCategory, HardeningEnvVar,
-    HomeToolDir, app_dirs, home_tool_dirs, validate_sbpl_path,
+    HomeToolDir, TOOL_PATH_ENV_VARS, ToolPathEnvVar, ToolPathOverride, app_dirs, home_tool_dirs,
+    tool_override_path_is_safe, tool_path_env_overrides, validate_sbpl_path,
 };
 
 // SBPL profile generation — kept public for unit tests.
@@ -63,6 +69,10 @@ pub use landlock_mod::{
     FsAccess, FsRule, LandlockPolicy, NetRule, blocked_syscall_names, describe_policy,
     generate_policy,
 };
+// Kernel capability probe — used by integration tests (securityfs is
+// root-only on some hosts, so tests cannot read abi_version from there).
+#[cfg(target_os = "linux")]
+pub use landlock_mod::available_abi_version;
 
 // ── Platform-agnostic sandbox API ──────────────────────────────
 
@@ -81,6 +91,7 @@ pub struct SandboxConfig<'a> {
     pub home_dir: &'a Path,
     pub extra_read: &'a [PathBuf],
     pub extra_write: &'a [PathBuf],
+    pub extra_socket: &'a [PathBuf],
     pub extra_deny: &'a [PathBuf],
     /// If `Some`, only include these home tool dirs (tighter profile via discovery).
     /// If `None`, all known home tool dirs are included.
@@ -91,6 +102,10 @@ pub struct SandboxConfig<'a> {
     pub extra_ports: &'a [u16],
     pub localhost_ports: &'a [u16],
     pub proxy_port: Option<u16>,
+    /// Force all egress through the proxy: restrict kernel-level egress to the
+    /// proxy port only, dropping the default `*:443` allowance (#53). Consumed
+    /// by the Landlock net-rule builder.
+    pub proxy_forced: bool,
     pub allow_env_files: bool,
     pub allow_localhost_any: bool,
     pub scratch_dir: Option<&'a Path>,
@@ -99,6 +114,8 @@ pub struct SandboxConfig<'a> {
     pub copilot_install_dir: Option<&'a Path>,
     /// JAVA_HOME directory — grants JDK read + dylib loading.
     pub java_home: Option<&'a Path>,
+    /// DOTNET_ROOT directory — grants .NET SDK read + dylib loading.
+    pub dotnet_root: Option<&'a Path>,
     /// Global git hooks directory from `core.hooksPath`.
     pub git_hooks_path: Option<&'a Path>,
     /// Shared .git directory for git worktrees.
@@ -107,6 +124,8 @@ pub struct SandboxConfig<'a> {
     pub deny_clipboard: bool,
     /// Allow JVM Attach API unix sockets in /tmp (.java_pid* pattern only).
     pub allow_jvm_attach: bool,
+    /// Allow MSBuild worker-node unix sockets in /tmp (MSBuild<pid> pattern only).
+    pub allow_msbuild: bool,
     /// Allow Docker/Colima/OrbStack access (daemon socket + ~/.docker read).
     pub allow_docker: bool,
     /// Electron app bundle Contents directory (macOS only, ignored on Linux).
@@ -121,6 +140,11 @@ pub struct SandboxConfig<'a> {
     pub allow_cache_exec_any: bool,
     /// Allow Launch Services (`open` command) for OAuth browser flows.
     pub allow_browser: bool,
+    /// Use Bubblewrap for namespace isolation (Linux only).
+    /// - `Some(true)`: Always use bwrap (fail if unavailable)
+    /// - `Some(false)`: Never use bwrap (Landlock+seccomp only)
+    /// - `None`: Auto-detect and use if available (graceful degradation)
+    pub use_bubblewrap: Option<bool>,
 }
 
 /// A validated, platform-specific sandbox ready for execution.
@@ -140,10 +164,18 @@ pub struct PreparedSandbox {
     scratch_dir: Option<PathBuf>,
     proxy_port: Option<u16>,
     agent: Agent,
+    /// Specific localhost ports the user has explicitly opened.
+    allow_localhost: Vec<u16>,
+    /// Whether all localhost ports are open (`--allow-localhost-any`).
+    allow_localhost_any: bool,
     /// Landlock + seccomp pre-computed sandbox data (Linux only).
     /// Built in the parent process; applied in pre_exec.
     #[cfg(target_os = "linux")]
     precomputed: landlock_mod::PrecomputedSandbox,
+    /// Bubblewrap execution wrapper (Linux only).
+    /// If Some, bwrap is used to wrap the execution.
+    #[cfg(target_os = "linux")]
+    bwrap_wrapper: Option<bubblewrap::BubblewrapWrapper>,
 }
 
 impl PreparedSandbox {
@@ -233,23 +265,27 @@ fn prepare_impl(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
         home_dir: config.home_dir,
         extra_read: config.extra_read,
         extra_write: config.extra_write,
+        allow_socket: config.extra_socket,
         extra_deny: config.extra_deny,
         existing_home_tool_dirs: config.existing_home_tool_dirs,
         existing_app_dirs: config.existing_app_dirs,
         extra_ports: config.extra_ports,
         localhost_ports: config.localhost_ports,
         proxy_port: config.proxy_port,
+        proxy_forced: config.proxy_forced,
         allow_env_files: config.allow_env_files,
         allow_localhost_any: config.allow_localhost_any,
         scratch_dir: config.scratch_dir,
         allow_tmp_exec: config.allow_tmp_exec,
         copilot_install_dir: config.copilot_install_dir,
         java_home: config.java_home,
+        dotnet_root: config.dotnet_root,
         git_hooks_path: config.git_hooks_path,
         git_common_dir: config.git_common_dir,
         allow_gpg_signing: config.allow_gpg_signing,
         deny_clipboard: config.deny_clipboard,
         allow_jvm_attach: config.allow_jvm_attach,
+        allow_msbuild: config.allow_msbuild,
         allow_docker: config.allow_docker,
         electron_app_dir: config.electron_app_dir,
         agent: config.agent,
@@ -266,19 +302,16 @@ fn prepare_impl(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
         scratch_dir: config.scratch_dir.map(Path::to_path_buf),
         proxy_port: config.proxy_port,
         agent: config.agent,
+        allow_localhost: config.localhost_ports.to_vec(),
+        allow_localhost_any: config.allow_localhost_any,
     })
 }
 
 #[cfg(target_os = "linux")]
 fn prepare_impl(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
     // Warn about config options that Linux cannot enforce at kernel level.
-    if !config.extra_deny.is_empty() {
-        ui::warn(
-            "--deny-path has no effect on Linux: \
-             Landlock cannot deny subpaths within allowed directories. \
-             Proxy and env hardening provide defense-in-depth.",
-        );
-    }
+    // (Deny paths are handled after bwrap resolution below — with Bubblewrap
+    // they ARE enforced, via mount masks.)
     if !config.allow_env_files {
         ui::warn(
             "allow_env_files=false is not fully enforceable on Linux: \
@@ -303,15 +336,84 @@ fn prepare_impl(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
              Docker socket access is not yet implemented in the Landlock backend.",
         );
     }
-    if !config.allow_cache_exec.is_empty() || config.allow_cache_exec_any {
+    // Finding 2: on Linux, allow_localhost_any drops EVERY Landlock TCP-connect
+    // rule (any host, any port), not just localhost — Landlock is port-based and
+    // cannot express "all localhost ports only". This disables kernel network
+    // restriction entirely; an agent can raw-socket to any remote host:port.
+    // macOS still pins localhost at the kernel level, so this is Linux-specific.
+    // proxy.forced supersedes it (reconciled earlier) and is the safe choice.
+    if config.allow_localhost_any {
         ui::warn(
-            "--allow-cache-exec has no effect on Linux: \
-             ~/Library/Caches is a macOS-specific path.",
+            "--allow-localhost-any DISABLES kernel network restriction entirely on Linux: \
+             Landlock is port-based and cannot allow 'all localhost ports' without allowing \
+             the same ports on every remote host, so ALL Landlock TCP-connect rules are dropped \
+             (an agent can then connect to any host:port directly). macOS still pins localhost. \
+             Prefer --proxy-forced (which supersedes this flag) or specific --allow-localhost <PORT>.",
         );
     }
 
     let policy = landlock_mod::generate_policy(config);
     let profile_text = landlock_mod::describe_policy(&policy);
+
+    // Finding 1: Landlock cannot deny subpaths inside the writable project tree,
+    // so the project's .git/hooks (and other git-persistence files) stay
+    // writable — a persistence-escape vector. When Bubblewrap is active we
+    // re-bind those pre-existing paths read-only to restore macOS parity. In a
+    // git worktree the real hooks live under the shared git_common_dir (which
+    // the sandbox grants write access to), so pass it through to cover them too.
+    let ro_protect = bubblewrap::git_persistence_paths(config.project_dir, config.git_common_dir);
+
+    // Deny-path masks: Landlock cannot deny subpaths within allowed
+    // directories, but Bubblewrap can shadow them at the mount level — denied
+    // files read as EACCES, denied dirs read as empty (macOS gives EACCES for
+    // both; the content is unreachable either way).
+    let deny_masks = bubblewrap::build_deny_masks(config.extra_deny, config.scratch_dir);
+
+    // Decide bubblewrap wrapping before `precompute()` consumes `policy`.
+    // `resolve()` only clones `fs_rules`/`net_rules` on the arms that actually
+    // build a wrapper (explicit-on, or auto-detect with bwrap available) — the
+    // disabled and fallback arms borrow and clone nothing.
+    let bwrap_wrapper = bubblewrap::resolve(
+        config.use_bubblewrap,
+        &policy.fs_rules,
+        &policy.net_rules,
+        policy.restrict_net_connect,
+        &ro_protect,
+        &deny_masks,
+    )?;
+
+    if !config.extra_deny.is_empty() {
+        if bwrap_wrapper.is_some() {
+            let masked = deny_masks.mask_count();
+            if masked > 0 {
+                ui::info(&format!(
+                    "Deny paths enforced via Bubblewrap mount masks ({masked} masked)."
+                ));
+            }
+            let skipped = deny_masks.skipped();
+            if !skipped.is_empty() {
+                let list = skipped
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui::warn(&format!(
+                    "{} deny path(s) could not be mount-masked and are NOT \
+                     enforced: {list}",
+                    skipped.len()
+                ));
+                if let Some(reason) = deny_masks.placeholder_error() {
+                    ui::warn(&format!("File deny paths were skipped: {reason}."));
+                }
+            }
+        } else {
+            ui::warn(
+                "Deny paths are NOT enforced without Bubblewrap: Landlock cannot \
+                 deny subpaths within allowed directories. Proxy and env hardening \
+                 provide defense-in-depth.",
+            );
+        }
+    }
 
     // Pre-compute everything in the parent process.
     // ABI check, BPF construction, and all allocation happens here.
@@ -325,7 +427,10 @@ fn prepare_impl(config: &SandboxConfig) -> Result<PreparedSandbox, String> {
         scratch_dir: config.scratch_dir.map(Path::to_path_buf),
         proxy_port: config.proxy_port,
         agent: config.agent,
+        allow_localhost: config.localhost_ports.to_vec(),
+        allow_localhost_any: config.allow_localhost_any,
         precomputed,
+        bwrap_wrapper,
     })
 }
 
@@ -349,6 +454,9 @@ fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
     if let Some(dir) = config.java_home {
         policy::validate_sbpl_path(dir).map_err(|e| format!("JAVA_HOME: {e}"))?;
     }
+    if let Some(dir) = config.dotnet_root {
+        policy::validate_sbpl_path(dir).map_err(|e| format!("DOTNET_ROOT: {e}"))?;
+    }
     if let Some(p) = config.git_hooks_path {
         policy::validate_sbpl_path(p).map_err(|e| format!("Git hooks path: {e}"))?;
     }
@@ -369,6 +477,9 @@ fn validate_config_paths(config: &SandboxConfig) -> Result<(), String> {
     }
     for p in config.extra_write {
         policy::validate_sbpl_path(p).map_err(|e| format!("--allow-write path: {e}"))?;
+    }
+    for p in config.extra_socket {
+        policy::validate_sbpl_path(p).map_err(|e| format!("--allow-socket path: {e}"))?;
     }
     for p in config.extra_deny {
         policy::validate_sbpl_path(p).map_err(|e| format!("--deny-path path: {e}"))?;

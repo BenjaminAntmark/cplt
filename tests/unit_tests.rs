@@ -8,7 +8,7 @@ use cplt::is_unsafe_root;
 use cplt::proxy::{is_blocked_in_content, is_domain_match, is_private_hostname, is_private_ip};
 use cplt::sandbox::{
     HardeningCategory, ProfileOptions, SandboxConfig, build_sandbox_env, generate_policy,
-    generate_profile, validate_sbpl_path,
+    generate_profile, tool_override_path_is_safe, tool_path_env_overrides, validate_sbpl_path,
 };
 
 // ============================================================
@@ -379,24 +379,280 @@ fn allow_private_domains_rejects_empty_string() {
     assert!(result.is_err(), "empty domain should be rejected");
 }
 
+// ── Blocklist subscriptions (issue #144, Phase 1) ────────────────────────────
+
 #[test]
-fn allow_private_domains_bypasses_private_ip_check() {
-    use cplt::proxy::{is_domain_match, is_private_ip};
-    // Simulate the bypass condition in handle_connect:
-    // block if private IP AND not in allow_private_domains
-    let private_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
-    let allow_private = vec!["intern.nav.no".to_string()];
+fn subscriptions_parse_bare_url_and_pinned() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "\
+[proxy.subscriptions]
+refresh = \"daily\"
+blocklists = [
+  \"https://example.com/blocklist.txt\",
+  { url = \"https://example.com/pinned.txt\", sha256 = \"ABCDEF\" },
+]
+";
+    let resolved = Config::parse(toml)
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    let set = &resolved.proxy_subscriptions;
+    assert_eq!(set.refresh, cplt::subscriptions::RefreshInterval::Daily);
+    assert_eq!(set.blocklists.len(), 2);
+    assert_eq!(set.blocklists[0].url, "https://example.com/blocklist.txt");
+    assert_eq!(set.blocklists[0].sha256, None);
+    assert_eq!(set.blocklists[1].url, "https://example.com/pinned.txt");
+    // Pinned hash is normalized to lowercase.
+    assert_eq!(set.blocklists[1].sha256.as_deref(), Some("abcdef"));
+}
 
-    // Domain in list → should NOT be blocked
+#[test]
+fn subscriptions_invalid_refresh_rejected() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "[proxy.subscriptions]\nrefresh = \"hourly\"\n";
+    let result = Config::parse(toml).unwrap().merge(CliFlags::default());
+    assert!(result.is_err(), "invalid refresh value must be rejected");
+}
+
+#[test]
+fn subscriptions_absent_means_empty_no_regression() {
+    // No [proxy.subscriptions] configured → empty set → behaviour identical to
+    // today (nothing merged into the effective blocklist).
+    use cplt::config::{CliFlags, Config};
+    let resolved = Config::parse("")
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    assert!(resolved.proxy_subscriptions.is_empty());
+    assert!(cplt::subscriptions::load_cached_domains(&resolved.proxy_subscriptions).is_empty());
+}
+
+#[test]
+fn repo_config_rejects_proxy_subscriptions() {
+    // A malicious repo must not be able to add a subscription. The repo config
+    // schema has no [proxy] table, so `.cplt.toml` cannot express one at all.
+    let cplt_toml = "\
+[proxy.subscriptions]
+blocklists = [\"https://attacker.example/evil.txt\"]
+";
+    let result = cplt::repo_config::parse_and_validate(cplt_toml);
     assert!(
-        !is_private_ip(&private_ip) || is_domain_match("mcp.intern.nav.no", &allow_private),
-        "domain in allow_private_domains should bypass private IP block"
+        result.is_err(),
+        "repo .cplt.toml must reject [proxy.subscriptions]"
     );
+}
 
-    // Domain not in list → should be blocked
+#[test]
+fn subscriptions_reject_non_https_scheme() {
+    // Only https:// (and file:// for a local mirror) are accepted. http://,
+    // junk, and `-`-prefixed values (which curl could otherwise parse as flags)
+    // must fail at config-load time.
+    use cplt::config::{CliFlags, Config};
+    for bad in [
+        "http://example.com/list.txt",
+        "ftp://example.com/list.txt",
+        "-K/tmp/evil-curlrc",
+        "--output=/tmp/pwned",
+        "example.com/list.txt",
+    ] {
+        let toml = format!("[proxy.subscriptions]\nblocklists = [\"{bad}\"]\n");
+        let result = Config::parse(&toml).unwrap().merge(CliFlags::default());
+        assert!(
+            result.is_err(),
+            "subscription url {bad:?} must be rejected at config load"
+        );
+    }
+}
+
+#[test]
+fn subscriptions_accept_https_and_file_scheme() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "\
+[proxy.subscriptions]
+blocklists = [
+  \"https://example.com/list.txt\",
+  \"file:///tmp/local-mirror.txt\",
+]
+";
+    let resolved = Config::parse(toml)
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    assert_eq!(resolved.proxy_subscriptions.blocklists.len(), 2);
+}
+
+// #126 Tier 2: `allow_private_domains_bypasses_private_ip_check` used to live
+// here, but it only re-implemented the guard's boolean expression with local
+// constants and never drove `handle_connect`, so deleting the real private-IP
+// SSRF guard left it green (vacuous). `handle_connect` and the test-only DNS
+// resolver are private to the `cplt` crate and cannot be reached from this
+// external integration-test crate, so the real end-to-end replacement lives in
+// `src/proxy.rs`: `proxy_blocks_private_ip_resolution_when_not_allowlisted` and
+// `proxy_allowlist_bypasses_private_ip_block`. The `is_domain_match` suffix
+// semantics this test also touched are still covered below.
+#[test]
+fn proxy_upstream_parsed_from_config() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "[proxy]\nupstream = \"http://corp-proxy.example.com:8080\"\n";
+    let resolved = Config::parse(toml)
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    let up = resolved.proxy_upstream.expect("upstream should be set");
+    assert_eq!(up.host, "corp-proxy.example.com");
+    assert_eq!(up.port, 8080);
+}
+
+#[test]
+fn proxy_upstream_cli_overrides_config() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "[proxy]\nupstream = \"http://config-proxy.example.com:8080\"\n";
+    let cli = CliFlags {
+        proxy_upstream: Some("http://cli-proxy.example.com:3128".to_string()),
+        ..Default::default()
+    };
+    let resolved = Config::parse(toml).unwrap().merge(cli).unwrap();
+    let up = resolved.proxy_upstream.expect("upstream should be set");
+    assert_eq!(up.host, "cli-proxy.example.com");
+    assert_eq!(up.port, 3128);
+}
+
+#[test]
+fn proxy_upstream_none_when_unset() {
+    use cplt::config::{CliFlags, Config};
+    let resolved = Config::parse("[proxy]\nenabled = true\n")
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    assert!(resolved.proxy_upstream.is_none());
+}
+
+#[test]
+fn proxy_upstream_invalid_url_rejected() {
+    use cplt::config::{CliFlags, Config};
+    // Missing port and unsupported scheme must both fail config loading (fail-closed).
+    let toml = "[proxy]\nupstream = \"http://corp-proxy.example.com\"\n";
     assert!(
-        is_private_ip(&private_ip) && !is_domain_match("evil.com", &allow_private),
-        "domain not in allow_private_domains should still be blocked"
+        Config::parse(toml)
+            .unwrap()
+            .merge(CliFlags::default())
+            .is_err()
+    );
+    let toml = "[proxy]\nupstream = \"https://corp-proxy.example.com:8080\"\n";
+    assert!(
+        Config::parse(toml)
+            .unwrap()
+            .merge(CliFlags::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn proxy_upstream_no_proxy_parsed_from_config() {
+    use cplt::config::{CliFlags, Config};
+    // A leading-dot entry must be normalized to a bare host so is_domain_match
+    // handles it. `.contains` (not exact eq) keeps this robust against any
+    // ambient NO_PROXY on the test host.
+    let toml = "[proxy]\nupstream_no_proxy = [\".Internal.Example.COM\", \"corp.example\"]\n";
+    let resolved = Config::parse(toml)
+        .unwrap()
+        .merge(CliFlags::default())
+        .unwrap();
+    assert!(
+        resolved
+            .proxy_upstream_no_proxy
+            .contains(&"internal.example.com".to_string()),
+        "leading dot + case must normalize; got: {:?}",
+        resolved.proxy_upstream_no_proxy
+    );
+    assert!(
+        resolved
+            .proxy_upstream_no_proxy
+            .contains(&"corp.example".to_string())
+    );
+}
+
+#[test]
+fn proxy_upstream_no_proxy_cli_overrides_config() {
+    use cplt::config::{CliFlags, Config};
+    let toml = "[proxy]\nupstream_no_proxy = [\"config-only.example.com\"]\n";
+    let cli = CliFlags {
+        proxy_upstream_no_proxy: vec!["cli-host.example.net".to_string()],
+        ..Default::default()
+    };
+    let resolved = Config::parse(toml).unwrap().merge(cli).unwrap();
+    assert!(
+        resolved
+            .proxy_upstream_no_proxy
+            .contains(&"cli-host.example.net".to_string()),
+        "CLI entry must be present; got: {:?}",
+        resolved.proxy_upstream_no_proxy
+    );
+    assert!(
+        !resolved
+            .proxy_upstream_no_proxy
+            .contains(&"config-only.example.com".to_string()),
+        "CLI must override (replace) the config list; got: {:?}",
+        resolved.proxy_upstream_no_proxy
+    );
+}
+
+#[test]
+fn proxy_upstream_no_proxy_merges_env() {
+    use cplt::config::{CliFlags, Config};
+    // The ambient NO_PROXY/no_proxy is merged on top of config/CLI. Inject the
+    // value directly via merge_with_no_proxy_env instead of mutating the
+    // process-global environment: cargo runs tests on parallel threads, and
+    // set_var/remove_var is UB while sibling tests read env (edition 2024),
+    // besides clobbering a developer's real NO_PROXY.
+    let toml = "[proxy]\nupstream_no_proxy = [\"config-host.example.com\"]\n";
+    let resolved = Config::parse(toml)
+        .unwrap()
+        .merge_with_no_proxy_env(
+            CliFlags::default(),
+            Some(".env-host.example.io, other.example".to_string()),
+        )
+        .unwrap();
+    assert!(
+        resolved
+            .proxy_upstream_no_proxy
+            .contains(&"env-host.example.io".to_string()),
+        "NO_PROXY env entry (leading dot stripped) must be merged in; got: {:?}",
+        resolved.proxy_upstream_no_proxy
+    );
+    assert!(
+        resolved
+            .proxy_upstream_no_proxy
+            .contains(&"config-host.example.com".to_string()),
+        "config entries must survive the env merge; got: {:?}",
+        resolved.proxy_upstream_no_proxy
+    );
+}
+
+#[test]
+fn config_show_redacts_upstream_credentials() {
+    // `cplt config show`/`explain` print proxy.upstream through
+    // redact_upstream_url. A URL carrying `user:pass@` must never leak the
+    // password to the terminal (these summaries get pasted into issues/CI),
+    // but the host:port must stay visible so the summary is still useful.
+    let shown = cplt::proxy::redact_upstream_url("http://alice:s3cret@corp.example.com:8080");
+    assert!(
+        !shown.contains("s3cret"),
+        "password leaked in config show: {shown}"
+    );
+    assert!(
+        shown.contains("corp.example.com:8080"),
+        "host should remain visible: {shown}"
+    );
+    assert_eq!(shown, "http://alice:***@corp.example.com:8080");
+}
+
+#[test]
+fn config_show_upstream_without_credentials_unchanged() {
+    // A no-userinfo upstream has no secret, so config show displays it verbatim.
+    assert_eq!(
+        cplt::proxy::redact_upstream_url("http://corp.example.com:8080"),
+        "http://corp.example.com:8080"
     );
 }
 
@@ -458,23 +714,27 @@ fn profile_contains_deny_default() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -493,23 +753,27 @@ fn profile_allows_tty_ioctl() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -537,23 +801,27 @@ fn landlock_policy_device_files_have_ioctl() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        extra_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -561,6 +829,7 @@ fn landlock_policy_device_files_have_ioctl() {
         allow_cache_exec: &[],
         allow_cache_exec_any: false,
         allow_browser: false,
+        use_bubblewrap: None,
     });
 
     let device_paths = ["/dev/tty", "/dev/ptmx", "/dev/pts"];
@@ -599,23 +868,27 @@ fn profile_grants_project_access() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -630,6 +903,30 @@ fn profile_grants_project_access() {
         p.contains("(allow file-map-executable (subpath \"/projects/app\"))"),
         "Project dir must allow file-map-executable for native Node addons"
     );
+    assert!(
+        p.contains("(allow file-read* (literal \"/Users/test/.gitconfig.local\"))"),
+        "Included user Git config should be readable"
+    );
+    assert!(
+        p.contains("(deny file-write* (literal \"/Users/test/.gitconfig.local\"))"),
+        "Included user Git config must remain read-only"
+    );
+    assert!(
+        p.contains("(allow file-read* (literal \"/Users/test/.gitignore_global\"))"),
+        "Global Git ignore file should be readable"
+    );
+    assert!(
+        p.contains("(deny file-write* (literal \"/Users/test/.gitignore_global\"))"),
+        "Global Git ignore file must remain read-only"
+    );
+    assert!(
+        p.contains("(deny file-write* (literal \"/Users/test/.gitconfig\"))"),
+        "Global Git config must remain read-only"
+    );
+    assert!(
+        p.contains("(deny file-write* (literal \"/Users/test/.config/git/config\"))"),
+        "XDG Git config must remain read-only"
+    );
 }
 
 #[test]
@@ -639,23 +936,27 @@ fn profile_grants_copilot_config_access() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -668,29 +969,87 @@ fn profile_grants_copilot_config_access() {
 }
 
 #[test]
+fn profile_grants_claude_config_access() {
+    temp_env::with_var_unset("CLAUDE_CONFIG_DIR", || {
+        let home = std::path::Path::new("/Users/test");
+        let agent_dirs = cplt::agent::Agent::Claude.config_dirs(home);
+        let p = generate_profile(&ProfileOptions {
+            project_dir: std::path::Path::new("/projects/app"),
+            home_dir: home,
+            extra_read: &[],
+            extra_write: &[],
+            allow_socket: &[],
+            extra_deny: &[],
+            existing_home_tool_dirs: None,
+            existing_app_dirs: None,
+            extra_ports: &[],
+            localhost_ports: &[],
+            proxy_port: None,
+            proxy_forced: false,
+            allow_env_files: false,
+            allow_localhost_any: false,
+            scratch_dir: None,
+            allow_tmp_exec: false,
+            copilot_install_dir: None,
+            java_home: None,
+            dotnet_root: None,
+            git_hooks_path: None,
+            git_common_dir: None,
+            allow_gpg_signing: false,
+            deny_clipboard: false,
+            allow_jvm_attach: false,
+            allow_msbuild: false,
+            allow_docker: false,
+            electron_app_dir: None,
+            agent: cplt::agent::Agent::Claude,
+            agent_dirs: &agent_dirs,
+            allow_cache_exec: &[],
+            allow_cache_exec_any: false,
+            allow_browser: false,
+        });
+        // Config dir + top-level config file are readable and writable.
+        assert!(p.contains("(allow file-read* (subpath \"/Users/test/.claude\"))"));
+        assert!(p.contains("(allow file-write* (subpath \"/Users/test/.claude\"))"));
+        assert!(p.contains("(allow file-read* (subpath \"/Users/test/.claude.json\"))"));
+        assert!(p.contains("(allow file-write* (subpath \"/Users/test/.claude.json\"))"));
+        // Writable config dir must not be executable (persistence guard).
+        assert!(p.contains("(deny process-exec (subpath \"/Users/test/.claude\"))"));
+        // Auto-executing artifacts are write-denied (host-persistence guard);
+        // the deny is emitted after the dir-wide allow, so SBPL last-match-wins
+        // lets it override.
+        assert!(p.contains("(deny file-write* (subpath \"/Users/test/.claude/statusline.sh\"))"));
+        assert!(p.contains("(deny file-write* (subpath \"/Users/test/.claude/plugins\"))"));
+    });
+}
+
+#[test]
 fn profile_denies_sensitive_dirs() {
     let p = generate_profile(&ProfileOptions {
         project_dir: std::path::Path::new("/projects/app"),
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -734,23 +1093,27 @@ fn profile_denies_sensitive_files() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -759,13 +1122,7 @@ fn profile_denies_sensitive_files() {
         allow_cache_exec_any: false,
         allow_browser: false,
     });
-    for file in &[
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".gem/credentials",
-        ".vault-token",
-    ] {
+    for file in &[".netrc", ".pypirc", ".gem/credentials", ".vault-token"] {
         assert!(
             p.contains(&format!(
                 "(deny file-read* (literal \"/Users/test/{file}\"))"
@@ -782,23 +1139,27 @@ fn profile_denies_credential_files_in_tool_dirs() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -815,6 +1176,7 @@ fn profile_denies_credential_files_in_tool_dirs() {
         ".gradle/gradle.properties",
         ".cargo/credentials",
         ".cargo/credentials.toml",
+        ".npmrc",
     ] {
         assert!(
             p.contains(&format!(
@@ -851,25 +1213,30 @@ fn profile_allows_credential_files_when_user_opts_in() {
         extra_read: &[
             PathBuf::from("/Users/test/.m2/settings.xml"),
             PathBuf::from("/Users/test/.gradle/gradle.properties"),
+            PathBuf::from("/Users/test/.npmrc"),
         ],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -909,6 +1276,18 @@ fn profile_allows_credential_files_when_user_opts_in() {
         "re-allow must come AFTER deny for gradle.properties"
     );
 
+    // Same for npmrc
+    let deny_pos = p
+        .find("(deny file-read* (literal \"/Users/test/.npmrc\"))")
+        .unwrap();
+    let allow_pos = p
+        .find("(allow file-read* (literal \"/Users/test/.npmrc\"))")
+        .expect("should have a post-deny re-allow for .npmrc");
+    assert!(
+        allow_pos > deny_pos,
+        "re-allow must come AFTER deny for .npmrc"
+    );
+
     // Files NOT in extra_read should remain denied without override
     assert!(
         !p.contains("(allow file-read* (literal \"/Users/test/.cargo/credentials\"))"),
@@ -930,23 +1309,27 @@ fn profile_extra_read_overrides_denied_dotfile_directory() {
             "/Users/test/.config/gcloud/application_default_credentials.json",
         )],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -987,23 +1370,27 @@ fn profile_extra_read_overrides_multiple_denied_dotfile_dirs() {
             PathBuf::from("/Users/test/.aws/credentials"),
         ],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1042,23 +1429,27 @@ fn profile_restricts_outbound_tcp() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1104,23 +1495,27 @@ fn profile_extra_ports_adds_allows() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[8080, 3000],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1150,23 +1545,27 @@ fn profile_allow_browser_enables_lsopen() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1188,23 +1587,27 @@ fn profile_proxy_port_allows_localhost() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: Some(18080),
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1230,23 +1633,27 @@ fn profile_allow_localhost_opens_specific_ports() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[3000, 8080],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1287,23 +1694,27 @@ fn profile_deny_rules_come_after_allow_rules() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1331,23 +1742,27 @@ fn profile_allows_gh_config_read_only() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1377,23 +1792,27 @@ fn profile_allows_file_map_executable_for_copilot() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1419,23 +1838,27 @@ fn profile_denies_env_files_by_default() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1485,23 +1908,27 @@ fn profile_allows_env_files_when_flag_set() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: true,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1523,23 +1950,27 @@ fn profile_env_deny_comes_after_project_allow() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1573,23 +2004,27 @@ fn profile_env_deny_comes_after_user_allows() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[std::path::PathBuf::from("/projects")],
         extra_write: &[std::path::PathBuf::from("/projects")],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1662,23 +2097,27 @@ fn profile_allows_all_localhost_when_flag_set() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: true,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1718,23 +2157,27 @@ fn profile_allows_all_tcp_outbound_when_jvm_and_localhost_any() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: true,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: true,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1770,23 +2213,27 @@ fn profile_denies_write_to_copilot_pkg() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -1847,6 +2294,8 @@ fn home_tool_dirs_has_all_runtime_entries() {
         ".gradle",
         ".m2",
         ".konan",
+        ".nuget",
+        ".dotnet",
         "go/pkg",
         ".cargo/registry",
         ".cargo/git",
@@ -1869,6 +2318,16 @@ fn home_tool_dirs_has_all_runtime_entries() {
     assert!(
         paths.contains(&"Library/pnpm"),
         "HOME_TOOL_DIRS missing Library/pnpm"
+    );
+
+    // pnpm config dirs are handled by AppDirs, not HOME_TOOL_DIRS
+    assert!(
+        !paths.contains(&"Library/Preferences/pnpm"),
+        "Library/Preferences/pnpm should NOT be in HOME_TOOL_DIRS (handled by AppDirs)"
+    );
+    assert!(
+        !paths.contains(&".config/pnpm"),
+        ".config/pnpm should NOT be in HOME_TOOL_DIRS (handled by AppDirs)"
     );
 }
 
@@ -1905,6 +2364,7 @@ fn env_allowlist_includes_essential_vars() {
     assert!(ENV_PREFIX_ALLOWLIST.contains(&"LC_"));
     assert!(ENV_PREFIX_ALLOWLIST.contains(&"COPILOT_"));
     assert!(ENV_PREFIX_ALLOWLIST.contains(&"MISE_"));
+    assert!(ENV_PREFIX_ALLOWLIST.contains(&"OTEL_"));
 }
 
 #[test]
@@ -1949,6 +2409,11 @@ fn env_allowlist_includes_new_runtime_vars() {
 
     // pnpm
     assert!(ENV_ALLOWLIST.contains(&"PNPM_HOME"));
+    assert!(ENV_ALLOWLIST.contains(&"NPM_CONFIG_USERCONFIG"));
+
+    // .NET / dotnet CLI
+    assert!(ENV_ALLOWLIST.contains(&"DOTNET_CLI_HOME"));
+    assert!(ENV_ALLOWLIST.contains(&"DOTNET_ROOT"));
 
     // Prefixes
     assert!(ENV_PREFIX_ALLOWLIST.contains(&"PYENV_"));
@@ -1994,23 +2459,27 @@ fn profile_denies_exec_from_tmp() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2047,6 +2516,11 @@ fn profile_denies_exec_from_tmp() {
         !p.contains(".java_pid"),
         "Default profile must NOT contain .java_pid socket rules — JVM attach is opt-in"
     );
+    // Must NOT contain MSBuild worker-node socket rules by default (opt-in via --allow-msbuild)
+    assert!(
+        !p.contains("MSBuild[0-9]+$"),
+        "Default profile must NOT contain MSBuild worker-node socket rules — MSBuild is opt-in"
+    );
 }
 
 #[test]
@@ -2056,23 +2530,27 @@ fn profile_allows_jvm_attach_when_flag_set() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: true,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2127,6 +2605,75 @@ fn profile_allows_jvm_attach_when_flag_set() {
     );
 }
 
+#[test]
+fn profile_allows_msbuild_when_flag_set() {
+    let p = generate_profile(&ProfileOptions {
+        project_dir: std::path::Path::new("/projects/app"),
+        home_dir: std::path::Path::new("/Users/test"),
+        extra_read: &[],
+        extra_write: &[],
+        allow_socket: &[],
+        extra_deny: &[],
+        existing_home_tool_dirs: None,
+        existing_app_dirs: None,
+        extra_ports: &[],
+        localhost_ports: &[],
+        proxy_port: None,
+        proxy_forced: false,
+        allow_env_files: false,
+        allow_localhost_any: false,
+        scratch_dir: None,
+        allow_tmp_exec: false,
+        copilot_install_dir: None,
+        java_home: None,
+        dotnet_root: None,
+        git_hooks_path: None,
+        git_common_dir: None,
+        allow_gpg_signing: false,
+        deny_clipboard: false,
+        allow_jvm_attach: false,
+        allow_msbuild: true,
+        allow_docker: false,
+        electron_app_dir: None,
+        agent: cplt::agent::Agent::Copilot,
+        agent_dirs: &[],
+        allow_cache_exec: &[],
+        allow_cache_exec_any: false,
+        allow_browser: false,
+    });
+    // Must allow unix socket bind+inbound+connect for the MSBuild worker-node
+    // pipe (MSBuild<pid>). Three operations needed: bind (worker node creates
+    // socket), inbound (worker node accepts), outbound (client connects).
+    assert!(
+        p.contains(
+            r#"(allow network-bind (local unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#
+        ),
+        "Profile must allow unix socket bind for MSBuild worker-node IPC"
+    );
+    assert!(
+        p.contains(
+            r#"(allow network-inbound (local unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#
+        ),
+        "Profile must allow unix socket inbound for MSBuild worker-node IPC"
+    );
+    assert!(
+        p.contains(
+            r#"(allow network-outbound (remote unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#
+        ),
+        "Profile must allow unix socket connect for MSBuild worker-node IPC"
+    );
+    // Must NOT have broad subpath unix socket rules (would expose SSH agent)
+    assert!(
+        !p.contains("unix-socket (subpath \"/private/tmp\")"),
+        "Profile must NOT have broad subpath unix-socket rule — exposes SSH_AUTH_SOCK"
+    );
+    // Must NOT enable JVM attach as a side effect
+    assert!(
+        !p.contains(".java_pid"),
+        "allow_msbuild must NOT also enable JVM Attach API socket rules"
+    );
+}
+
 // ============================================================
 // TCP bind uses localhost (SBPL limitation: cannot restrict to loopback only)
 // ============================================================
@@ -2138,23 +2685,27 @@ fn profile_allows_localhost_tcp_bind() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2187,23 +2738,27 @@ fn allow_localhost_any_affects_both_backends() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: true,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2212,11 +2767,12 @@ fn allow_localhost_any_affects_both_backends() {
         allow_cache_exec_any: false,
         allow_browser: false,
     });
-    // macOS SBPL should allow all localhost ports
+    // macOS SBPL should allow all localhost ports.
+    // #126 Tier 2: dropped the always-true `|| p.contains("network-outbound")`
+    // disjunct (every profile contains that substring) so this now actually
+    // asserts the unrestricted localhost outbound rule is present.
     assert!(
-        p.contains(r#"(allow network-outbound (local ip "localhost:*"))"#)
-            || p.contains(r#"(allow network-outbound (remote ip "localhost:*"))"#)
-            || p.contains("network-outbound"),
+        p.contains(r#"(allow network-outbound (remote ip "localhost:*"))"#),
         "macOS profile should have unrestricted localhost outbound when allow_localhost_any=true"
     );
 
@@ -2226,23 +2782,27 @@ fn allow_localhost_any_affects_both_backends() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        extra_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: true,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2250,6 +2810,7 @@ fn allow_localhost_any_affects_both_backends() {
         allow_cache_exec: &[],
         allow_cache_exec_any: false,
         allow_browser: false,
+        use_bubblewrap: None,
     });
     assert!(
         !landlock_policy.restrict_net_connect,
@@ -2277,23 +2838,27 @@ fn config_options_parity_across_backends() {
         home_dir: home,
         extra_read: &extra_read,
         extra_write: &extra_write,
+        extra_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &ports,
         localhost_ports: &lh_ports,
         proxy_port: Some(9090),
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: Some(&scratch),
         allow_tmp_exec: true,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: true,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2301,6 +2866,7 @@ fn config_options_parity_across_backends() {
         allow_cache_exec: &[],
         allow_cache_exec_any: false,
         allow_browser: false,
+        use_bubblewrap: None,
     };
 
     // ── Landlock policy ──
@@ -2361,23 +2927,27 @@ fn config_options_parity_across_backends() {
         home_dir: home,
         extra_read: &extra_read,
         extra_write: &extra_write,
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &ports,
         localhost_ports: &lh_ports,
         proxy_port: Some(9090),
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: Some(&scratch),
         allow_tmp_exec: true,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: true,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2440,23 +3010,27 @@ fn profile_denies_git_persistence_vectors() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2500,23 +3074,27 @@ fn profile_denies_write_to_cplt_toml() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2542,23 +3120,27 @@ fn default_profile() -> String {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -2826,6 +3408,119 @@ fn env_sanitized_injects_hardening_vars() {
         "should inject __CPLT_TRUST_LOCKED to block cplt trust inside sandbox"
     );
     assert_eq!(trust_lock.unwrap().1, "1");
+
+    let autoupdate = env.vars.iter().find(|(k, _)| k == "DISABLE_AUTOUPDATER");
+    assert!(
+        autoupdate.is_some(),
+        "should inject DISABLE_AUTOUPDATER to block agent self-update inside sandbox"
+    );
+    assert_eq!(autoupdate.unwrap().1, "1");
+}
+
+#[test]
+fn env_claude_injects_autoupdater_and_suppresses_copilot_vars() {
+    let parent = make_env(&[
+        ("HOME", "/Users/test"),
+        ("PATH", "/usr/bin"),
+        ("GH_TOKEN", "gh-secret"),
+        ("COPILOT_GITHUB_TOKEN", "copilot-secret"),
+        ("COPILOT_FOO", "x"),
+    ]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::Claude);
+
+    // Auto-update disabled (no --no-auto-update flag exists for Claude Code)
+    let autoupdate = env.vars.iter().find(|(k, _)| k == "DISABLE_AUTOUPDATER");
+    assert_eq!(
+        autoupdate.map(|(_, v)| v.as_str()),
+        Some("1"),
+        "DISABLE_AUTOUPDATER should be injected for Claude"
+    );
+
+    // Copilot-only auth vars must not leak to a non-Copilot agent
+    for leaked in &["GH_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_FOO"] {
+        assert!(
+            !env.vars.iter().any(|(k, _)| k == leaked),
+            "{leaked} should be suppressed for Claude"
+        );
+    }
+}
+
+#[test]
+fn env_opencode_redirects_claude_config_dir() {
+    // oh-my-openagent writes transcripts to $CLAUDE_CONFIG_DIR/transcripts
+    // (default ~/.claude), which the sandbox denies for OpenCode — cplt must
+    // redirect it into the write-allowed OpenCode state dir.
+    let parent = make_env(&[("HOME", "/home/test"), ("PATH", "/usr/bin")]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::OpenCode);
+
+    let found = env.vars.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR");
+    assert!(
+        found.is_some(),
+        "should inject CLAUDE_CONFIG_DIR for OpenCode"
+    );
+    assert_eq!(
+        found.unwrap().1,
+        "/home/test/.local/state/opencode/claude-config"
+    );
+}
+
+#[test]
+fn env_opencode_claude_config_dir_respects_xdg_state_home() {
+    let parent = make_env(&[("HOME", "/home/test"), ("XDG_STATE_HOME", "/xdg/state")]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::OpenCode);
+
+    let found = env.vars.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR");
+    assert_eq!(found.unwrap().1, "/xdg/state/opencode/claude-config");
+}
+
+#[test]
+fn env_opencode_claude_config_dir_respects_user_override() {
+    // User-set CLAUDE_CONFIG_DIR passes through untouched (allowlisted) —
+    // cplt must not clobber it with the redirect.
+    let parent = make_env(&[
+        ("HOME", "/home/test"),
+        ("CLAUDE_CONFIG_DIR", "/custom/claude"),
+    ]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::OpenCode);
+
+    let matches: Vec<_> = env
+        .vars
+        .iter()
+        .filter(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .collect();
+    assert_eq!(matches.len(), 1, "exactly one CLAUDE_CONFIG_DIR entry");
+    assert_eq!(matches[0].1, "/custom/claude");
+}
+
+#[test]
+fn env_opencode_claude_config_dir_empty_is_treated_as_unset() {
+    // An empty CLAUDE_CONFIG_DIR in parent env must not prevent injection —
+    // the plugin would resolve it to a relative "transcripts/" path and hit EACCES.
+    let parent = make_env(&[("HOME", "/home/test"), ("CLAUDE_CONFIG_DIR", "")]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::OpenCode);
+
+    let matches: Vec<_> = env
+        .vars
+        .iter()
+        .filter(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .collect();
+    assert_eq!(matches.len(), 1, "exactly one CLAUDE_CONFIG_DIR entry");
+    assert_eq!(
+        matches[0].1,
+        "/home/test/.local/state/opencode/claude-config"
+    );
+}
+
+#[test]
+fn env_claude_config_dir_not_injected_for_other_agents() {
+    for agent in [cplt::agent::Agent::Copilot, cplt::agent::Agent::Claude] {
+        let parent = make_env(&[("HOME", "/home/test"), ("PATH", "/usr/bin")]);
+        let env = build_sandbox_env(&parent, &[], false, &[], None, agent);
+        assert!(
+            !env.vars.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"),
+            "CLAUDE_CONFIG_DIR redirect must not be injected for {agent:?}"
+        );
+    }
 }
 
 #[test]
@@ -3157,6 +3852,29 @@ fn env_prefix_denies_secret_suffixes() {
 }
 
 #[test]
+fn env_yarn_npm_auth_ident_is_stripped() {
+    // Yarn Berry's YARN_NPM_AUTH_IDENT is a base64 `user:password` registry
+    // credential. It must be stripped by the _IDENT deny-suffix even though the
+    // YARN_ prefix is allowlisted, while benign YARN_ config vars still pass.
+    let parent = make_env(&[
+        ("HOME", "/Users/test"),
+        ("PATH", "/usr/bin"),
+        ("YARN_NPM_AUTH_IDENT", "dXNlcjpwYXNzd29yZA=="),
+        ("YARN_CACHE_FOLDER", "/some/cache"),
+    ]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::Copilot);
+
+    assert!(
+        !env.vars.iter().any(|(k, _)| k == "YARN_NPM_AUTH_IDENT"),
+        "YARN_NPM_AUTH_IDENT (base64 user:pass) must not leak through YARN_ prefix"
+    );
+    assert!(
+        env.vars.iter().any(|(k, _)| k == "YARN_CACHE_FOLDER"),
+        "benign YARN_ config var should still pass through"
+    );
+}
+
+#[test]
 fn env_explicit_allowlist_bypasses_suffix_deny() {
     // GH_TOKEN and GITHUB_TOKEN are in the explicit ENV_ALLOWLIST and must pass
     // through even though they end in _TOKEN.
@@ -3183,6 +3901,72 @@ fn env_explicit_allowlist_bypasses_suffix_deny() {
     );
 }
 
+#[test]
+fn env_otel_prefix_passthrough_and_secret_suffix_strip() {
+    // a) OTEL_EXPORTER_OTLP_ENDPOINT passes through in sanitized (non-inherit) mode.
+    // b) COPILOT_OTEL_ENABLED passes through (covered by the COPILOT_ prefix).
+    // c) OTEL_FOO_TOKEN is stripped — deny-suffix wins over the OTEL_ prefix.
+    let parent = make_env(&[
+        ("HOME", "/Users/test"),
+        ("PATH", "/usr/bin"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317"),
+        ("OTEL_SERVICE_NAME", "my-service"),
+        ("COPILOT_OTEL_ENABLED", "true"),
+        ("OTEL_FOO_TOKEN", "secret-otel-token"),
+    ]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::Copilot);
+
+    assert!(
+        env.vars
+            .iter()
+            .any(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT"),
+        "OTEL_EXPORTER_OTLP_ENDPOINT should pass through via OTEL_ prefix"
+    );
+    assert!(
+        env.vars.iter().any(|(k, _)| k == "OTEL_SERVICE_NAME"),
+        "OTEL_SERVICE_NAME should pass through via OTEL_ prefix"
+    );
+    assert!(
+        env.vars.iter().any(|(k, _)| k == "COPILOT_OTEL_ENABLED"),
+        "COPILOT_OTEL_ENABLED should pass through via COPILOT_ prefix"
+    );
+    assert!(
+        !env.vars.iter().any(|(k, _)| k == "OTEL_FOO_TOKEN"),
+        "OTEL_FOO_TOKEN must be stripped by the _TOKEN deny-suffix despite OTEL_ prefix"
+    );
+}
+
+#[test]
+fn env_otel_passes_through_for_opencode_agent() {
+    // OpenCode has native OpenTelemetry support. OTEL_* vars are not Copilot-specific,
+    // so they must pass through for non-Copilot agents (only COPILOT_* and the GitHub
+    // tokens are suppressed for non-Copilot agents). COPILOT_OTEL_* is suppressed here.
+    let parent = make_env(&[
+        ("HOME", "/Users/test"),
+        ("PATH", "/usr/bin"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otel.example.com"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer abc123"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "user.name=test"),
+        ("COPILOT_OTEL_ENABLED", "true"),
+    ]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::OpenCode);
+
+    for var in [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_RESOURCE_ATTRIBUTES",
+    ] {
+        assert!(
+            env.vars.iter().any(|(k, _)| k == var),
+            "{var} should pass through to OpenCode via OTEL_ prefix"
+        );
+    }
+    assert!(
+        !env.vars.iter().any(|(k, _)| k == "COPILOT_OTEL_ENABLED"),
+        "COPILOT_OTEL_ENABLED must be suppressed for non-Copilot agents"
+    );
+}
+
 // ============================================================
 // Scratch dir SBPL rules
 // ============================================================
@@ -3195,23 +3979,27 @@ fn profile_scratch_dir_adds_all_permissions() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: Some(scratch),
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3262,23 +4050,27 @@ fn profile_allow_tmp_exec_removes_denies() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: true,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3424,12 +4216,14 @@ fn profile_allows_copilot_install_dir() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
@@ -3438,11 +4232,13 @@ fn profile_allows_copilot_install_dir() {
             "/Users/test/n/lib/node_modules/@github/copilot",
         )),
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3475,23 +4271,27 @@ fn profile_allows_vscode_copilot_path() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: Some(std::path::Path::new(vscode_dir)),
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3522,6 +4322,178 @@ fn profile_no_copilot_install_dir_omits_section() {
 }
 
 #[test]
+fn profile_allows_dotnet_root_when_set() {
+    // Simulates actions/setup-dotnet installing the SDK in the writable
+    // dotnet CLI state directory, whose broad process-exec rule is denied.
+    let dotnet_root = "/Users/test/.dotnet";
+    let p = generate_profile(&ProfileOptions {
+        project_dir: std::path::Path::new("/projects/app"),
+        home_dir: std::path::Path::new("/Users/test"),
+        extra_read: &[],
+        extra_write: &[],
+        allow_socket: &[],
+        extra_deny: &[],
+        existing_home_tool_dirs: None,
+        existing_app_dirs: None,
+        extra_ports: &[],
+        localhost_ports: &[],
+        proxy_port: None,
+        proxy_forced: false,
+        allow_env_files: false,
+        allow_localhost_any: false,
+        scratch_dir: None,
+        allow_tmp_exec: false,
+        copilot_install_dir: None,
+        java_home: None,
+        dotnet_root: Some(std::path::Path::new(dotnet_root)),
+        git_hooks_path: None,
+        git_common_dir: None,
+        allow_gpg_signing: false,
+        deny_clipboard: false,
+        allow_jvm_attach: false,
+        allow_msbuild: false,
+        allow_docker: false,
+        electron_app_dir: None,
+        agent: cplt::agent::Agent::Copilot,
+        agent_dirs: &[],
+        allow_cache_exec: &[],
+        allow_cache_exec_any: false,
+        allow_browser: false,
+    });
+    assert!(
+        p.contains(&format!("(allow file-read* (subpath \"{dotnet_root}\"))")),
+        "Profile must allow reading DOTNET_ROOT"
+    );
+    assert!(
+        p.contains(&format!(
+            "(allow file-map-executable (subpath \"{dotnet_root}\"))"
+        )),
+        "Profile must allow file-map-executable for DOTNET_ROOT (hostfxr/dylib loading)"
+    );
+    let exec_deny = p
+        .find(&format!("(deny process-exec (subpath \"{dotnet_root}\"))"))
+        .expect("writable ~/.dotnet must deny broad process execution");
+    let host_allow = p
+        .find(&format!(
+            "(allow process-exec (literal \"{dotnet_root}/dotnet\"))"
+        ))
+        .expect("DOTNET_ROOT must allow executing the dotnet host");
+    assert!(
+        host_allow > exec_deny,
+        "The narrow dotnet host allow must override the broad ~/.dotnet exec deny"
+    );
+    assert!(
+        p.contains(&format!(
+            "(deny file-write* (literal \"{dotnet_root}/dotnet\"))"
+        )),
+        "The executable dotnet host must remain read-only"
+    );
+    // MSBuild forks compiler workers (csc, VBCSCompiler) straight out of
+    // {DOTNET_ROOT}/sdk/<ver>/Roslyn/bincore, and copies apphost templates
+    // out of sdk/shared — both need exec re-allowed over the broad
+    // ~/.dotnet deny, same pattern as the host binary above.
+    for subdir in ["sdk", "shared"] {
+        let sub_allow = p
+            .find(&format!(
+                "(allow process-exec (subpath \"{dotnet_root}/{subdir}\"))"
+            ))
+            .unwrap_or_else(|| panic!("DOTNET_ROOT/{subdir} must allow process-exec"));
+        assert!(
+            sub_allow > exec_deny,
+            "The {subdir} exec allow must override the broad ~/.dotnet exec deny"
+        );
+        assert!(
+            p.contains(&format!(
+                "(deny file-write* (subpath \"{dotnet_root}/{subdir}\"))"
+            )),
+            "DOTNET_ROOT/{subdir} must remain read-only"
+        );
+    }
+}
+
+#[test]
+fn profile_no_dotnet_root_omits_section() {
+    let p = default_profile();
+    assert!(
+        !p.contains("DOTNET_ROOT"),
+        "Default profile should not have a DOTNET_ROOT section when unset"
+    );
+}
+
+/// `$DOTNET_ROOT/{sdk,shared}` are the only trees where cplt re-grants
+/// `process-exec` inside an otherwise-writable area, so they must stay
+/// read-only even when the user's own `allow.write` covers them — otherwise
+/// the agent can drop a binary there and execute it, bypassing
+/// `allow_tmp_exec` / `allow_cache_exec`. SBPL is last-match-wins, so this is
+/// purely a question of emission order.
+#[test]
+fn profile_dotnet_exec_paths_stay_readonly_under_user_allow_write() {
+    let dotnet_root = "/Users/test/.dotnet";
+    let p = generate_profile(&ProfileOptions {
+        project_dir: std::path::Path::new("/projects/app"),
+        home_dir: std::path::Path::new("/Users/test"),
+        extra_read: &[],
+        // The user allows writes to the whole dotnet root (or any parent).
+        extra_write: &[std::path::PathBuf::from(dotnet_root)],
+        allow_socket: &[],
+        extra_deny: &[],
+        existing_home_tool_dirs: None,
+        existing_app_dirs: None,
+        extra_ports: &[],
+        localhost_ports: &[],
+        proxy_port: None,
+        proxy_forced: false,
+        allow_env_files: false,
+        allow_localhost_any: false,
+        scratch_dir: None,
+        allow_tmp_exec: false,
+        copilot_install_dir: None,
+        java_home: None,
+        dotnet_root: Some(std::path::Path::new(dotnet_root)),
+        git_hooks_path: None,
+        git_common_dir: None,
+        allow_gpg_signing: false,
+        deny_clipboard: false,
+        allow_jvm_attach: false,
+        allow_msbuild: false,
+        allow_docker: false,
+        electron_app_dir: None,
+        agent: cplt::agent::Agent::Copilot,
+        agent_dirs: &[],
+        allow_cache_exec: &[],
+        allow_cache_exec_any: false,
+        allow_browser: false,
+    });
+
+    let user_write = p
+        .find(&format!("(allow file-write* (subpath \"{dotnet_root}\"))"))
+        .expect("user allow.write must be emitted");
+
+    for subdir in ["sdk", "shared"] {
+        let write_deny = p
+            .find(&format!(
+                "(deny file-write* (subpath \"{dotnet_root}/{subdir}\"))"
+            ))
+            .unwrap_or_else(|| panic!("DOTNET_ROOT/{subdir} must deny writes"));
+        assert!(
+            write_deny > user_write,
+            "the {subdir} write-deny must come AFTER the user's allow.write, \
+             or exec-allowed SDK dirs become writable (write-then-exec)"
+        );
+    }
+
+    let host_deny = p
+        .find(&format!(
+            "(deny file-write* (literal \"{dotnet_root}/dotnet\"))"
+        ))
+        .expect("dotnet host must deny writes");
+    assert!(
+        host_deny > user_write,
+        "the dotnet host write-deny must come AFTER the user's allow.write"
+    );
+}
+
+#[test]
 fn profile_allows_electron_app_bundle() {
     let electron_dir = "/Applications/Visual Studio Code.app/Contents";
     let p = generate_profile(&ProfileOptions {
@@ -3529,23 +4501,27 @@ fn profile_allows_electron_app_bundle() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: Some(std::path::Path::new(electron_dir)),
         agent: cplt::agent::Agent::Copilot,
@@ -3686,23 +4662,27 @@ fn profile_allows_git_hooks_path() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: Some(std::path::Path::new("/Users/test/.config/git/hooks")),
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3745,23 +4725,27 @@ fn profile_allows_git_worktree_common_dir() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: Some(std::path::Path::new("/Users/test/repos/main-repo/.git")),
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3896,23 +4880,27 @@ fn profile_gpg_signing_allows_public_keyring() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3942,23 +4930,27 @@ fn profile_gpg_signing_allows_agent_socket() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -3985,23 +4977,27 @@ fn profile_gpg_signing_denies_private_keys() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4027,23 +5023,27 @@ fn profile_gpg_signing_rules_come_after_deny() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4079,23 +5079,27 @@ fn profile_gpg_signing_uses_literal_not_subpath() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4119,23 +5123,27 @@ fn profile_gpg_signing_deny_path_wins() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &deny,
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4162,23 +5170,27 @@ fn profile_gpg_signing_denies_legacy_secring() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4200,23 +5212,27 @@ fn profile_gpg_signing_allows_socket_file_read() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: true,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4511,6 +5527,54 @@ fn env_gradle_macos_sandbox_respects_pass_env() {
 }
 
 // ============================================================
+// build_sandbox_env — DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER injection
+// ============================================================
+
+#[test]
+fn env_injects_dotnet_do_not_use_msbuild_server() {
+    let parent = make_env(&[("HOME", "/Users/test"), ("PATH", "/usr/bin")]);
+    let env = build_sandbox_env(&parent, &[], false, &[], None, cplt::agent::Agent::Copilot);
+
+    let dotnet = env
+        .vars
+        .iter()
+        .find(|(k, _)| k == "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER");
+    assert!(
+        dotnet.is_some(),
+        "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER should always be injected to disable persistent server reuse"
+    );
+    assert_eq!(dotnet.unwrap().1, "1");
+}
+
+#[test]
+fn env_dotnet_do_not_use_msbuild_server_respects_pass_env() {
+    let parent = make_env(&[
+        ("HOME", "/Users/test"),
+        ("DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "0"),
+    ]);
+    let extra = vec!["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER".to_string()];
+    let env = build_sandbox_env(
+        &parent,
+        &extra,
+        false,
+        &[],
+        None,
+        cplt::agent::Agent::Copilot,
+    );
+
+    let dotnet = env
+        .vars
+        .iter()
+        .find(|(k, _)| k == "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER");
+    assert!(dotnet.is_some());
+    assert_eq!(
+        dotnet.unwrap().1,
+        "0",
+        "--pass-env should prevent forcing DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1"
+    );
+}
+
+// ============================================================
 // NODE_OPTIONS sanitization — strip dangerous preload flags
 // ============================================================
 
@@ -4620,11 +5684,12 @@ fn validate_catches_typo_in_sandbox_key() {
 #[test]
 fn validate_catches_unknown_proxy_key() {
     use cplt::config::{DiagnosticLevel, validate_config};
-    let diagnostics = validate_config("[proxy]\nenabled = true\ntimeout = 30\n");
+    // `tiemout` is a typo of the real `timeout` field — it must be flagged.
+    let diagnostics = validate_config("[proxy]\nenabled = true\ntiemout = 30\n");
     assert!(
         diagnostics
             .iter()
-            .any(|d| { d.level == DiagnosticLevel::Error && d.message.contains("timeout") })
+            .any(|d| { d.level == DiagnosticLevel::Error && d.message.contains("tiemout") })
     );
 }
 
@@ -4637,6 +5702,7 @@ enabled = false
 port = 18080
 blocked_domains = "file.txt"
 allowed_domains = "file.txt"
+default_allowlist = false
 log_file = "log.txt"
 
 [allow]
@@ -4690,23 +5756,27 @@ fn profile_docker_disabled_by_default() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4734,23 +5804,27 @@ fn profile_docker_enabled_allows_config_and_sockets() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: true,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4810,23 +5884,27 @@ fn profile_docker_skipped_when_deny_path_overlaps() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[std::path::PathBuf::from("/Users/test/.docker")],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: true,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4847,29 +5925,159 @@ fn profile_docker_skipped_when_deny_path_overlaps() {
 }
 
 #[test]
-fn profile_allow_cache_exec_subdir_adds_carveout() {
+fn profile_socket_allows_rules() {
     let p = generate_profile(&ProfileOptions {
         project_dir: std::path::Path::new("/projects/app"),
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[std::path::PathBuf::from(
+            "/Users/test/.codex/codex-lsp/daemon/daemon.sock",
+        )],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
+        allow_docker: false,
+        electron_app_dir: None,
+        agent: cplt::agent::Agent::Copilot,
+        agent_dirs: &[],
+        allow_cache_exec: &[],
+        allow_cache_exec_any: false,
+        allow_browser: false,
+    });
+
+    assert!(
+        p.contains(
+            r#"(allow file-read* (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock"))"#
+        ),
+        "Profile must allow read access to the socket path"
+    );
+    assert!(
+        p.contains(
+            r#"(allow file-write* (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock"))"#
+        ),
+        "Profile must allow write access to the socket path"
+    );
+    assert!(
+        p.contains(r#"(allow network-outbound (remote unix-socket (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock")))"#),
+        "Profile must allow network-outbound to the socket path"
+    );
+    assert!(
+        p.contains(r#"(allow network-bind (local unix-socket (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock")))"#),
+        "Profile must allow network-bind to the socket path"
+    );
+    assert!(
+        p.contains(r#"(allow network-inbound (local unix-socket (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock")))"#),
+        "Profile must allow network-inbound to the socket path"
+    );
+}
+
+#[test]
+fn profile_socket_skipped_when_deny_path_overlaps() {
+    let p = generate_profile(&ProfileOptions {
+        project_dir: std::path::Path::new("/projects/app"),
+        home_dir: std::path::Path::new("/Users/test"),
+        extra_read: &[],
+        extra_write: &[],
+        allow_socket: &[std::path::PathBuf::from(
+            "/Users/test/.codex/codex-lsp/daemon/daemon.sock",
+        )],
+        extra_deny: &[std::path::PathBuf::from("/Users/test/.codex")],
+        existing_home_tool_dirs: None,
+        existing_app_dirs: None,
+        extra_ports: &[],
+        localhost_ports: &[],
+        proxy_port: None,
+        proxy_forced: false,
+        allow_env_files: false,
+        allow_localhost_any: false,
+        scratch_dir: None,
+        allow_tmp_exec: false,
+        copilot_install_dir: None,
+        java_home: None,
+        dotnet_root: None,
+        git_hooks_path: None,
+        git_common_dir: None,
+        allow_gpg_signing: false,
+        deny_clipboard: false,
+        allow_jvm_attach: false,
+        allow_msbuild: false,
+        allow_docker: false,
+        electron_app_dir: None,
+        agent: cplt::agent::Agent::Copilot,
+        agent_dirs: &[],
+        allow_cache_exec: &[],
+        allow_cache_exec_any: false,
+        allow_browser: false,
+    });
+
+    assert!(
+        p.contains("Socket access skipped: --deny-path overlaps with /Users/test/.codex/codex-lsp/daemon/daemon.sock"),
+        "Profile must skip the socket rules when a parent directory is denied"
+    );
+    // #126 Tier 2: socket allows are emitted with `(literal ...)`, never
+    // `(subpath ...)`, so the old `!contains(subpath …)` assertion targeted a
+    // rule form that is never generated and could never catch a regression.
+    // Target the actual `(literal ...)` form the socket rules use.
+    assert!(
+        !p.contains(
+            r#"(allow file-read* (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock"))"#
+        ),
+        "Profile must not contain socket allows when parent dir is denied"
+    );
+    assert!(
+        !p.contains(
+            r#"(allow network-outbound (remote unix-socket (literal "/Users/test/.codex/codex-lsp/daemon/daemon.sock")))"#
+        ),
+        "Profile must not contain socket network allows when parent dir is denied"
+    );
+}
+
+#[test]
+fn profile_allow_cache_exec_subdir_adds_carveout() {
+    let p = generate_profile(&ProfileOptions {
+        project_dir: std::path::Path::new("/projects/app"),
+        home_dir: std::path::Path::new("/Users/test"),
+        extra_read: &[],
+        extra_write: &[],
+        allow_socket: &[],
+        extra_deny: &[],
+        existing_home_tool_dirs: None,
+        existing_app_dirs: None,
+        extra_ports: &[],
+        localhost_ports: &[],
+        proxy_port: None,
+        proxy_forced: false,
+        allow_env_files: false,
+        allow_localhost_any: false,
+        scratch_dir: None,
+        allow_tmp_exec: false,
+        copilot_install_dir: None,
+        java_home: None,
+        dotnet_root: None,
+        git_hooks_path: None,
+        git_common_dir: None,
+        allow_gpg_signing: false,
+        deny_clipboard: false,
+        allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4902,23 +6110,27 @@ fn profile_allow_cache_exec_any_allows_all_caches() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4945,23 +6157,27 @@ fn profile_default_denies_cache_exec() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -4984,23 +6200,27 @@ fn profile_allow_cache_exec_multiple_subdirs() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5106,23 +6326,27 @@ fn profile_cache_exec_carveout_comes_after_exec_deny() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5165,6 +6389,7 @@ fn repo_key_target_maps_sandbox_booleans_to_propose() {
 
     let propose_keys = [
         "sandbox.allow_jvm_attach",
+        "sandbox.allow_msbuild",
         "sandbox.allow_localhost_any",
         "sandbox.allow_docker",
         "sandbox.allow_tmp_exec",
@@ -5397,23 +6622,27 @@ fn chromium_runtime_rules_emitted_for_ms_playwright() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5454,23 +6683,27 @@ fn chromium_runtime_rules_emitted_for_ms_playwright_subpath() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5500,23 +6733,27 @@ fn chromium_runtime_rules_absent_by_default() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5543,23 +6780,27 @@ fn chromium_runtime_rules_absent_for_unrelated_cache_exec() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5587,23 +6828,27 @@ fn chromium_runtime_rules_absent_for_cache_exec_any_alone() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5640,23 +6885,27 @@ fn chromium_runtime_rules_absent_for_near_miss_names() {
             home_dir: std::path::Path::new("/Users/test"),
             extra_read: &[],
             extra_write: &[],
+            allow_socket: &[],
             extra_deny: &[],
             existing_home_tool_dirs: None,
             existing_app_dirs: None,
             extra_ports: &[],
             localhost_ports: &[],
             proxy_port: None,
+            proxy_forced: false,
             allow_env_files: false,
             allow_localhost_any: false,
             scratch_dir: None,
             allow_tmp_exec: false,
             copilot_install_dir: None,
             java_home: None,
+            dotnet_root: None,
             git_hooks_path: None,
             git_common_dir: None,
             allow_gpg_signing: false,
             deny_clipboard: false,
             allow_jvm_attach: false,
+            allow_msbuild: false,
             allow_docker: false,
             electron_app_dir: None,
             agent: cplt::agent::Agent::Copilot,
@@ -5696,23 +6945,27 @@ fn existing_app_dirs_none_includes_all() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5742,23 +6995,27 @@ fn existing_app_dirs_matching_includes_dir() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: Some(&existing),
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5789,23 +7046,27 @@ fn existing_app_dirs_nonmatching_excludes_dir() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: Some(&existing),
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5844,23 +7105,27 @@ fn existing_app_dirs_per_path_filtering() {
         home_dir: std::path::Path::new("/home/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: Some(&existing),
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -5932,23 +7197,27 @@ fn profile_opencode_config_dir_write_scoped_to_auth_json() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::OpenCode,
@@ -6013,23 +7282,27 @@ fn deny_clipboard_emits_pasteboard_deny_after_allow() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: true,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -6058,23 +7331,27 @@ fn no_deny_clipboard_by_default() {
         home_dir: std::path::Path::new("/Users/test"),
         extra_read: &[],
         extra_write: &[],
+        allow_socket: &[],
         extra_deny: &[],
         existing_home_tool_dirs: None,
         existing_app_dirs: None,
         extra_ports: &[],
         localhost_ports: &[],
         proxy_port: None,
+        proxy_forced: false,
         allow_env_files: false,
         allow_localhost_any: false,
         scratch_dir: None,
         allow_tmp_exec: false,
         copilot_install_dir: None,
         java_home: None,
+        dotnet_root: None,
         git_hooks_path: None,
         git_common_dir: None,
         allow_gpg_signing: false,
         deny_clipboard: false,
         allow_jvm_attach: false,
+        allow_msbuild: false,
         allow_docker: false,
         electron_app_dir: None,
         agent: cplt::agent::Agent::Copilot,
@@ -6087,4 +7364,707 @@ fn no_deny_clipboard_by_default() {
         !p.contains("com.apple.pasteboard"),
         "pasteboard deny rule must not appear by default"
     );
+}
+
+// ── Config coverage tests ─────────────────────────────────────────────────────
+
+/// Ensures every scalar key registered in CONFIG_KEYS appears in `config show`
+/// output. If you add a new key to the registry, `display_config` must also
+/// render it — otherwise this test fails.
+///
+/// Array-of-tables keys are excluded because they are structured differently in
+/// the output (e.g. `[[git_guard.allow_push]]` entries are not rendered as
+/// `key = value` lines by `display_config`).
+#[test]
+fn config_show_covers_all_registry_keys() {
+    use cplt::config::{ConfigValueType, all_config_keys};
+
+    // For each scalar key, verify lookup_key succeeds (registry is self-consistent)
+    // and get_config_value returns a non-empty default.
+    for key_info in all_config_keys() {
+        if matches!(key_info.value_type, ConfigValueType::ArrayOfTables) {
+            continue;
+        }
+        let dotted = format!("{}.{}", key_info.section, key_info.key);
+        let result = cplt::config::lookup_key(&dotted);
+        assert!(
+            result.is_ok(),
+            "registry key '{dotted}' cannot be looked up — lookup_key is broken"
+        );
+        let (_default_val, from_file) = cplt::config::get_config_value(result.unwrap(), None);
+        assert!(
+            !from_file,
+            "registry key '{dotted}' reports from_file=true without a config file"
+        );
+    }
+}
+
+/// Ensures validate_accepts_all_valid_keys stays in sync with the registry.
+/// Every non-array-of-tables key must appear in the TOML below — this forces
+/// authors to update the test when adding a new key.
+#[test]
+fn registry_keys_match_validate_all_valid_keys_fixture() {
+    use cplt::config::{ConfigValueType, all_config_keys};
+
+    // Sections/keys intentionally excluded from the validation fixture
+    // (repo-only keys, deprecated keys, or array-of-tables):
+    let excluded = &[
+        "deny.env",         // repo-local only
+        "sandbox.gh_proxy", // deprecated
+    ];
+
+    let toml = r#"
+[proxy]
+enabled = false
+forced = false
+port = 18080
+upstream = "http://corp-proxy.example.com:8080"
+upstream_no_proxy = []
+blocked_domains = "file.txt"
+allowed_domains = "file.txt"
+default_allowlist = false
+log_file = "log.txt"
+log_level = "none"
+timeout = 60
+allow_private_domains = []
+
+[allow]
+read = []
+write = []
+socket = []
+ports = []
+localhost = []
+
+[deny]
+paths = []
+
+[sandbox]
+agent = "copilot"
+preset = "standard"
+validate = true
+allow_env_files = false
+allow_localhost_any = false
+pass_env = []
+inherit_env = false
+allow_lifecycle_scripts = false
+allow_gpg_signing = false
+allow_tmp_exec = false
+scratch_dir = false
+audit = false
+use_bubblewrap = false
+quiet = false
+yes = false
+allow_jvm_attach = false
+allow_msbuild = false
+gradle_init = false
+allow_docker = false
+allow_cache_exec = []
+allow_cache_exec_any = false
+allow_browser = false
+git_push_prevention = false
+
+[gh_guard]
+enabled = false
+mode = "warn"
+scope_check = true
+block_auth_token = true
+inject_token = false
+unknown_command = "warn"
+allow_api_write = false
+
+[git_guard]
+enabled = false
+mode = "warn"
+prevent_push = true
+prevent_force_push = true
+protect_default_branch_only = false
+
+[audit]
+enabled = false
+destination = "stderr"
+level = "blocked"
+format = "text"
+"#;
+
+    // Parse the fixture so coverage is checked per-section, not by a bare
+    // substring. A plain `"{key} ="` grep matches ANYWHERE in the fixture, so
+    // keys that recur across sections (e.g. `enabled`, `mode`, `port`) let a
+    // key missing from ITS OWN section pass because a same-named key exists
+    // under a different section. Parsing forces each registry `section.key` to
+    // actually appear under `[section]`.
+    let parsed: toml::Value = toml::from_str(toml).expect("fixture TOML must parse");
+
+    for key_info in all_config_keys() {
+        if matches!(key_info.value_type, ConfigValueType::ArrayOfTables) {
+            continue;
+        }
+        let dotted = format!("{}.{}", key_info.section, key_info.key);
+        if excluded.contains(&dotted.as_str()) {
+            continue;
+        }
+        // #126 Tier 2 / #129: require `key` under its OWN `[section]` table, not
+        // merely somewhere in the fixture. This makes the guard force the
+        // fixture to cover every distinct section.key pair.
+        let covered = parsed
+            .get(key_info.section)
+            .and_then(|section| section.get(key_info.key))
+            .is_some();
+        assert!(
+            covered,
+            "registry key '{dotted}' is not covered under its own [{}] section in \
+             the fixture TOML in \
+             `registry_keys_match_validate_all_valid_keys_fixture` — add it",
+            key_info.section
+        );
+    }
+}
+
+// ============================================================
+// Tool-path env var overrides (GOPATH, CARGO_HOME, NODE_PATH, ...)
+// ============================================================
+
+fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+#[test]
+fn tool_path_gopath_custom_yields_writable_rule() {
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "/custom/gopath")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert_eq!(overrides.len(), 1, "GOPATH override should be emitted");
+    assert_eq!(
+        overrides[0].path,
+        std::path::PathBuf::from("/custom/gopath")
+    );
+    assert!(overrides[0].write, "GOPATH is a build cache → read+write");
+}
+
+#[test]
+fn tool_path_node_path_yields_read_only_rule() {
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("NODE_PATH", "/custom/node_modules")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(
+        overrides[0].path,
+        std::path::PathBuf::from("/custom/node_modules")
+    );
+    assert!(
+        !overrides[0].write,
+        "NODE_PATH is a lookup path → read-only"
+    );
+}
+
+#[test]
+fn tool_path_unset_env_vars_add_nothing() {
+    let home = std::path::Path::new("/home/tester");
+    let env: Vec<(String, String)> = Vec::new();
+    let overrides = tool_path_env_overrides(&env, home);
+    assert!(
+        overrides.is_empty(),
+        "no tool-path env vars set → no overrides"
+    );
+}
+
+#[test]
+fn tool_path_empty_value_adds_nothing() {
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert!(overrides.is_empty(), "empty value → treated as unset");
+}
+
+#[test]
+fn tool_path_default_value_not_double_added() {
+    // GOPATH pointing at the default ~/go is already covered by HOME_TOOL_DIRS
+    // (go/bin, go/pkg), so it must not produce an extra override.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "/home/tester/go")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert!(
+        overrides.is_empty(),
+        "default GOPATH must not be double-added, got: {overrides:?}"
+    );
+}
+
+#[test]
+fn tool_path_default_value_via_tilde_not_double_added() {
+    // The tilde form of the default must also resolve to ~/go and be skipped.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("CARGO_HOME", "~/.cargo")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert!(
+        overrides.is_empty(),
+        "default CARGO_HOME (~/.cargo) must not be double-added, got: {overrides:?}"
+    );
+}
+
+#[test]
+fn tool_path_tilde_is_expanded_to_home() {
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("CARGO_HOME", "~/alt-cargo")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(
+        overrides[0].path,
+        std::path::PathBuf::from("/home/tester/alt-cargo")
+    );
+    assert!(overrides[0].write);
+}
+
+#[test]
+fn tool_path_multiple_vars_mapped_by_access() {
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[
+        ("GOPATH", "/custom/gopath"),
+        ("CARGO_HOME", "/custom/cargo"),
+        ("NODE_PATH", "/custom/lookup"),
+        ("PIP_CACHE_DIR", "/custom/pip"),
+    ]);
+    let overrides = tool_path_env_overrides(&env, home);
+    let write: Vec<&std::path::Path> = overrides
+        .iter()
+        .filter(|o| o.write)
+        .map(|o| o.path.as_path())
+        .collect();
+    let read: Vec<&std::path::Path> = overrides
+        .iter()
+        .filter(|o| !o.write)
+        .map(|o| o.path.as_path())
+        .collect();
+    assert!(write.contains(&std::path::Path::new("/custom/gopath")));
+    assert!(write.contains(&std::path::Path::new("/custom/cargo")));
+    assert!(write.contains(&std::path::Path::new("/custom/pip")));
+    assert_eq!(read, vec![std::path::Path::new("/custom/lookup")]);
+}
+
+#[test]
+fn tool_path_same_path_write_wins_over_read() {
+    // If a read-only var and a write var resolve to the same custom path,
+    // the write grant must win (deduped to a single writable override).
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("NODE_PATH", "/shared/dir"), ("GOPATH", "/shared/dir")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert_eq!(overrides.len(), 1, "same path must be deduplicated");
+    assert_eq!(overrides[0].path, std::path::PathBuf::from("/shared/dir"));
+    assert!(overrides[0].write, "write grant wins over read");
+}
+
+// --- List-valued tool-path env vars (colon-separated on Unix) ---------------
+// GOPATH and NODE_PATH are OS path lists (`GOPATH=/a:/b`); each segment must
+// become its own override. Single-path vars are never split.
+
+#[test]
+fn tool_path_gopath_list_yields_one_override_per_segment() {
+    // GOPATH=/a:/b → two writable overrides, one per directory in the list.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "/a:/b")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    let paths: Vec<&std::path::Path> = overrides.iter().map(|o| o.path.as_path()).collect();
+    assert_eq!(overrides.len(), 2, "each GOPATH segment → its own override");
+    assert!(paths.contains(&std::path::Path::new("/a")));
+    assert!(paths.contains(&std::path::Path::new("/b")));
+    assert!(
+        overrides.iter().all(|o| o.write),
+        "GOPATH segments are build roots → read+write"
+    );
+}
+
+#[test]
+fn tool_path_node_path_list_yields_read_only_per_segment() {
+    // NODE_PATH=/x:/y → two read-only overrides, one per lookup directory.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("NODE_PATH", "/x:/y")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    let paths: Vec<&std::path::Path> = overrides.iter().map(|o| o.path.as_path()).collect();
+    assert_eq!(
+        overrides.len(),
+        2,
+        "each NODE_PATH segment → its own override"
+    );
+    assert!(paths.contains(&std::path::Path::new("/x")));
+    assert!(paths.contains(&std::path::Path::new("/y")));
+    assert!(
+        overrides.iter().all(|o| !o.write),
+        "NODE_PATH segments are lookup paths → read-only"
+    );
+}
+
+#[test]
+fn tool_path_list_empty_segments_are_ignored() {
+    // Doubled (`/a::/b`) and trailing (`/b:`) separators produce empty segments
+    // that must be skipped rather than resolving to HOME (join of an empty path).
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "/a::/b:")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    let paths: Vec<&std::path::Path> = overrides.iter().map(|o| o.path.as_path()).collect();
+    assert_eq!(
+        overrides.len(),
+        2,
+        "empty segments must be skipped, got: {overrides:?}"
+    );
+    assert!(paths.contains(&std::path::Path::new("/a")));
+    assert!(paths.contains(&std::path::Path::new("/b")));
+    assert!(
+        !paths.contains(&home),
+        "an empty segment must NOT resolve to HOME"
+    );
+}
+
+#[test]
+fn tool_path_single_path_var_with_colon_is_not_split() {
+    // A single-path var (CARGO_HOME) is never split, so a `:` in a weird-but-real
+    // directory name is preserved verbatim as one path.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("CARGO_HOME", "/weird:dir/cargo")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    assert_eq!(overrides.len(), 1, "single-path var must not be split");
+    assert_eq!(
+        overrides[0].path,
+        std::path::PathBuf::from("/weird:dir/cargo")
+    );
+    assert!(overrides[0].write);
+}
+
+#[test]
+fn tool_path_list_per_segment_safety_guard_drops_unsafe_segment() {
+    // GOPATH=/custom:/ → the list splits into /custom and /. tool_path_env_overrides
+    // emits both; the per-segment safety guard keeps /custom and drops the root.
+    let home = std::path::Path::new("/home/tester");
+    let env = env_pairs(&[("GOPATH", "/custom:/")]);
+    let overrides = tool_path_env_overrides(&env, home);
+    let kept: Vec<&std::path::Path> = overrides
+        .iter()
+        .map(|o| o.path.as_path())
+        .filter(|p| tool_override_path_is_safe(p, home))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![std::path::Path::new("/custom")],
+        "only the safe segment survives the per-segment guard"
+    );
+    assert!(
+        !tool_override_path_is_safe(std::path::Path::new("/"), home),
+        "the `/` segment must be dropped by the guard"
+    );
+}
+
+// --- Safety guard: reject over-broad tool-path overrides -------------------
+// tool_override_path_is_safe() is the choke point that stops an ambient env var
+// (e.g. GOPATH=$HOME or GOPATH=/) from silently widening the sandbox. It runs on
+// the already-canonicalized path, so `..` has been collapsed by then.
+
+#[test]
+fn tool_override_home_dir_is_dropped() {
+    // GOPATH=$HOME → granting write to the entire home dir defeats the sandbox.
+    let home = std::path::Path::new("/home/tester");
+    assert!(
+        !tool_override_path_is_safe(home, home),
+        "an override resolving to HOME itself must be dropped"
+    );
+}
+
+#[test]
+fn tool_override_filesystem_root_is_dropped() {
+    // GOPATH=/ → granting the whole filesystem must be dropped.
+    let home = std::path::Path::new("/home/tester");
+    assert!(
+        !tool_override_path_is_safe(std::path::Path::new("/"), home),
+        "an override resolving to / must be dropped"
+    );
+}
+
+#[test]
+fn tool_override_home_ancestor_is_dropped() {
+    // A relative value like GOPATH=../../.. canonicalizes to an ancestor of HOME
+    // (e.g. /home or /). Any ancestor of HOME is an over-grant and must be
+    // dropped — this holds cross-platform (is_unsafe_root does not list /home on
+    // macOS, so the HOME-ancestor check is what catches it there).
+    let home = std::path::Path::new("/home/tester");
+    for ancestor in ["/home", "/"] {
+        assert!(
+            !tool_override_path_is_safe(std::path::Path::new(ancestor), home),
+            "ancestor of HOME ({ancestor}) must be dropped"
+        );
+    }
+}
+
+#[test]
+fn tool_override_escaped_path_to_unsafe_root_is_dropped() {
+    // GOPATH=../../../../etc canonicalizes to /etc — resolve_tool_path's
+    // join-to-HOME does NOT contain it once `..` collapses. The guard catches the
+    // effective (canonicalized) grant. /tmp is an unsafe root everywhere; /etc is
+    // one on Linux.
+    let home = std::path::Path::new("/home/tester");
+    assert!(
+        !tool_override_path_is_safe(std::path::Path::new("/tmp"), home),
+        "an override resolving to /tmp must be dropped"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !tool_override_path_is_safe(std::path::Path::new("/etc"), home),
+        "an override escaping HOME to a system root must be dropped"
+    );
+}
+
+#[test]
+fn tool_override_normal_custom_dir_is_kept() {
+    // The feature must still work: a real custom tool dir that is neither a root
+    // nor HOME/an ancestor stays granted — both outside and inside HOME.
+    let home = std::path::Path::new("/home/tester");
+    assert!(
+        tool_override_path_is_safe(std::path::Path::new("/opt/custom-gopath"), home),
+        "a normal custom dir outside HOME must be granted"
+    );
+    assert!(
+        tool_override_path_is_safe(std::path::Path::new("/home/tester/go-alt"), home),
+        "a normal custom SUBdir of HOME must be granted"
+    );
+}
+
+// ── Post-session audit report (issue #54, Phase 1) ────────────────────────────
+
+use cplt::audit::{AuditReport, Baseline};
+
+/// Run a git command in `dir`, panicking on failure. Uses fixed identity and
+/// disables GPG signing so the test is hermetic.
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@e.x")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@e.x")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(status.status.success(), "git {args:?} failed");
+}
+
+/// The load-bearing property: diffing against the *pinned* baseline SHA still
+/// reports the agent's net change even when the agent COMMITS it inside the
+/// session (moving HEAD would otherwise hide it).
+#[test]
+fn audit_reports_net_change_even_after_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("app.rs"), "fn main() {}\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &["-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"],
+    );
+
+    // Capture the baseline BEFORE the "session".
+    let baseline = Baseline::capture(dir);
+
+    // The agent modifies a tracked file, adds a sensitive new file, and COMMITS
+    // both — moving HEAD forward. A HEAD-based diff would now show nothing.
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"x\"); }\n").unwrap();
+    std::fs::write(dir.join("deploy.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-q",
+            "-m",
+            "agent change",
+        ],
+    );
+
+    let report = baseline.finish(0);
+    match report {
+        AuditReport::Available {
+            changes,
+            total_added,
+            ..
+        } => {
+            let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            assert!(
+                paths.contains(&"app.rs"),
+                "tracked change must appear: {paths:?}"
+            );
+            assert!(
+                paths.contains(&"deploy.sh"),
+                "new file must appear: {paths:?}"
+            );
+            assert!(total_added >= 1, "should count added lines");
+            // The new shell script must be flagged sensitive.
+            let sh = changes.iter().find(|c| c.path == "deploy.sh").unwrap();
+            assert_eq!(sh.sensitive, Some("shell script"));
+        }
+        other => panic!("expected Available report, got {other:?}"),
+    }
+}
+
+/// An agent that creates a file and leaves it untracked is still reported via
+/// the before/after untracked-set difference.
+#[test]
+fn audit_reports_new_untracked_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("app.rs"), "fn main() {}\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &["-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"],
+    );
+
+    let baseline = Baseline::capture(dir);
+    std::fs::write(dir.join("leftover.txt"), "scratch\n").unwrap();
+
+    match baseline.finish(0) {
+        AuditReport::Available { changes, .. } => {
+            let f = changes.iter().find(|c| c.path == "leftover.txt");
+            assert!(f.is_some(), "untracked file must be reported");
+            assert!(f.unwrap().is_new_untracked);
+        }
+        other => panic!("expected Available report, got {other:?}"),
+    }
+}
+
+/// A non-git directory degrades cleanly to "unavailable" — never an error.
+#[test]
+fn audit_unavailable_for_non_git_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let baseline = Baseline::capture(tmp.path());
+    assert!(matches!(
+        baseline.finish(0),
+        AuditReport::Unavailable { .. }
+    ));
+}
+
+/// FIX 3 + FIX 4: a tracked-file DELETION surfaces with `+0 -N`, and a rename
+/// surfaces (under `--no-renames`) as a deletion of the old path plus an
+/// addition of the new one — not a single mangled `old => new` row. Paths with
+/// spaces round-trip verbatim thanks to `-z`.
+#[test]
+fn audit_reports_deletion_and_rename_as_delete_plus_add() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("keep.rs"), "a\nb\nc\n").unwrap();
+    std::fs::write(dir.join("gone.rs"), "x\ny\n").unwrap();
+    std::fs::write(dir.join("old name.rs"), "1\n2\n3\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &["-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"],
+    );
+
+    let baseline = Baseline::capture(dir);
+    // Delete a tracked file and rename another (git mv → staged rename).
+    std::fs::remove_file(dir.join("gone.rs")).unwrap();
+    git_in(dir, &["mv", "old name.rs", "new name.rs"]);
+
+    match baseline.finish(0) {
+        AuditReport::Available { changes, .. } => {
+            let by = |p: &str| changes.iter().find(|c| c.path == p).cloned();
+
+            let del = by("gone.rs").expect("deletion must appear");
+            assert_eq!(del.added, Some(0), "deletion has +0");
+            assert_eq!(del.deleted, Some(2), "deletion shows removed lines");
+
+            // Rename with --no-renames = delete of old + add of new (spaced OK).
+            let old = by("old name.rs").expect("rename old path must appear");
+            assert_eq!(old.added, Some(0));
+            assert_eq!(old.deleted, Some(3));
+            let new = by("new name.rs").expect("rename new path must appear");
+            assert_eq!(new.added, Some(3));
+            assert_eq!(new.deleted, Some(0));
+
+            // No mangled combined row should exist.
+            assert!(
+                by("old name.rs => new name.rs").is_none(),
+                "must not emit a combined rename row"
+            );
+        }
+        other => panic!("expected Available report, got {other:?}"),
+    }
+}
+
+/// FIX 5: in an empty repo (`git init`, no commits) tracked-change auditing is
+/// unavailable, but a NEW UNTRACKED file the agent creates must still be
+/// surfaced — a bootstrap session is not a blind spot.
+#[test]
+fn audit_reports_untracked_in_empty_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+
+    // No commits yet → no baseline SHA.
+    let baseline = Baseline::capture(dir);
+    std::fs::write(dir.join("bootstrap.sh"), "#!/bin/sh\n").unwrap();
+
+    match baseline.finish(0) {
+        AuditReport::Available {
+            changes,
+            tracked_audited,
+            ..
+        } => {
+            assert!(!tracked_audited, "empty repo cannot audit tracked changes");
+            let f = changes
+                .iter()
+                .find(|c| c.path == "bootstrap.sh")
+                .expect("new untracked file must be reported in empty repo");
+            assert!(f.is_new_untracked);
+            assert_eq!(f.sensitive, Some("shell script"));
+        }
+        other => panic!("expected Available (untracked-only) report, got {other:?}"),
+    }
+}
+
+/// FIX 1 (honesty, end-to-end): a real baseline whose pinned commit becomes
+/// UNREACHABLE mid-session (agent runs `git gc --prune=now`) must report
+/// `Incomplete` — never a false clean/empty `Available`. This is the dangerous
+/// false-negative direction the audit exists to prevent.
+#[test]
+fn audit_reports_incomplete_when_baseline_commit_pruned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("app.rs"), "fn main() {}\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &["-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"],
+    );
+
+    // Pin the baseline at the current commit.
+    let baseline = Baseline::capture(dir);
+
+    // Agent rewrites history and prunes: the pinned commit is now unreachable,
+    // so `git diff <pinned-sha>` fails.
+    std::fs::write(dir.join("app.rs"), "fn main() { let _ = 1; }\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(
+        dir,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "rewritten",
+        ],
+    );
+    git_in(dir, &["reflog", "expire", "--expire=now", "--all"]);
+    git_in(dir, &["gc", "--prune=now", "-q"]);
+
+    match baseline.finish(0) {
+        AuditReport::Incomplete { exit_code, .. } => assert_eq!(exit_code, 0),
+        other => panic!("expected Incomplete after prune, got {other:?}"),
+    }
 }

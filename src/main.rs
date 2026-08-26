@@ -2,8 +2,11 @@
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+#[cfg(target_os = "macos")]
+use cplt::gradle_init;
 use cplt::{
-    agent, config, discover, gh_proxy, proxy, repo_config, sandbox, scratch, trust, update,
+    agent, audit, check, config, discover, gh_proxy, proxy, repo_config, sandbox, scratch,
+    subscriptions, trust, update,
 };
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
@@ -29,7 +32,9 @@ const LONG_VERSION: &str = match option_env!("CPLT_LONG_VERSION") {
 /// - Linux: Landlock LSM + seccomp-BPF (kernel 5.13+, full network filtering on 6.7+)
 ///
 /// Supports GitHub Copilot CLI, OpenCode, Google Gemini CLI, Antigravity CLI,
-/// and Pi. Auto-detects which agent to use, or specify explicitly with --agent.
+/// Pi, and Claude Code. Copilot, OpenCode, Gemini, and Antigravity are
+/// auto-detected from PATH; Pi and Claude Code are explicit-only — select them
+/// with --agent. Use --agent to override the detected agent at any time.
 ///
 /// Defaults can be saved to ~/.config/cplt/config.toml
 /// so you don't need to pass flags every time. Run `cplt config init` to
@@ -68,6 +73,9 @@ EXAMPLES:
   cplt config explain sandbox.quiet
     Learn what a config key does and how to set it
 
+  cplt settings
+    Browse and edit settings interactively
+
   cplt update
     Update cplt to the latest release from GitHub
 
@@ -83,6 +91,15 @@ EXAMPLES:
   cplt trust accept allow_jvm_attach allow_docker
     Approve specific permissions from .cplt.toml
 
+  cplt exec -- npm install
+    Run npm install in the sandbox (filesystem/network isolated)
+
+  cplt exec -c \"npm install && npm test\"
+    Run compound shell commands in the sandbox
+
+  alias npm=\"cplt exec -- npm\"
+    Sandboxed npm for every invocation
+
   eval \"$(cplt --shell-setup)\"
     Add to your shell rc so 'copilot' runs the sandboxed version
 "
@@ -90,9 +107,21 @@ EXAMPLES:
 struct Cli {
     /// Which AI coding agent to sandbox.
     /// Resolved in order: this flag > sandbox.agent config > auto-detect from PATH.
-    /// Supported: copilot, opencode, gemini, antigravity, pi, shell
+    /// Supported: copilot, opencode, gemini, antigravity, pi, claude, shell
     #[arg(long, value_name = "AGENT")]
     agent: Option<String>,
+
+    /// Apply a named policy preset that sets a baseline for the five sandbox
+    /// toggles (localhost, env files, tmp exec, docker, lifecycle scripts).
+    /// Individual flags still override it (e.g. `--preset permissive
+    /// --no-allow-tmp-exec`). Resolved in order: this flag > [sandbox] preset
+    /// config. `standard` (the default when omitted) is a no-op baseline.
+    ///   strict:      all five off (deny-default)
+    ///   standard:    current defaults (all five off, scratch dir stays on)
+    ///   permissive:  localhost + tmp exec + lifecycle scripts on
+    ///   full-trust:  all five on
+    #[arg(long, value_name = "PRESET")]
+    preset: Option<config::Preset>,
 
     /// Which directory the agent can read and write to.
     /// Defaults to the current git repository root, or the working directory
@@ -112,7 +141,18 @@ struct Cli {
     #[arg(long)]
     no_proxy: bool,
 
-    /// Port for the local proxy to listen on [default: 18080].
+    /// Force all egress through the proxy (#53). Makes the proxy mandatory and
+    /// restricts kernel-level egress to the proxy port only (no direct *:443),
+    /// closing the raw-socket / `env -u HTTPS_PROXY` bypass. Fails closed: if the
+    /// proxy cannot start, the agent is not launched. Conflicts with --no-proxy.
+    #[arg(long)]
+    proxy_forced: bool,
+
+    /// Disable proxy-forced mode, even if enabled in config file.
+    #[arg(long)]
+    no_proxy_forced: bool,
+
+    /// Port for the local proxy to listen on [default: ephemeral port].
     /// Only relevant when --with-proxy is enabled.
     #[arg(long, value_name = "PORT")]
     proxy_port: Option<u16>,
@@ -130,6 +170,33 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     allowed_domains: Option<PathBuf>,
 
+    /// Enable fail-closed networking for this run (#52): restrict egress to the
+    /// agent's built-in default allowlist (GitHub Copilot infrastructure +
+    /// package registries for Copilot) merged with any --allowed-domains.
+    /// Everything else is blocked. Opt-in; overrides proxy.default_allowlist = false.
+    #[arg(long)]
+    default_allowlist: bool,
+
+    /// Escape hatch: disable the default allowlist for this run and allow all
+    /// domains (subject to the blocklist). Overrides --default-allowlist and
+    /// proxy.default_allowlist, and also ignores any --allowed-domains file.
+    #[arg(long)]
+    allow_all_domains: bool,
+
+    /// Discovery mode: run with the proxy in ALLOW-ALL mode (nothing is blocked)
+    /// and record every domain the agent contacts, then print the observed set
+    /// as a ready-to-paste allowlist. Use it to empirically build/verify an
+    /// agent's default allowlist. This run does NOT enforce domain filtering —
+    /// it overrides --preset strict / --default-allowlist / any configured
+    /// allowlist for the session. See docs/proxy.md.
+    #[arg(long)]
+    observe_domains: bool,
+
+    /// With --observe-domains, also write the bare observed domain list (one per
+    /// line) to this file, in addition to printing it to stderr.
+    #[arg(long, value_name = "FILE")]
+    observe_domains_out: Option<PathBuf>,
+
     /// Write proxy connection log to a file (one line per CONNECT).
     /// Useful for post-session audit. File is created if it doesn't exist.
     #[arg(long, value_name = "FILE")]
@@ -140,6 +207,27 @@ struct Cli {
     /// (--proxy-log) always records everything regardless of this setting.
     #[arg(long, value_name = "LEVEL")]
     proxy_log_level: Option<String>,
+
+    /// Timeout for proxy connections in seconds (default: 60).
+    /// Prevents long-running requests (like generating large reports) from hanging.
+    #[arg(long, value_name = "SECONDS")]
+    proxy_timeout: Option<u64>,
+
+    /// Upstream (corporate) proxy to forward CONNECT tunnels through, e.g.
+    /// http://corporate-proxy.example.com:8080. cplt still enforces all domain
+    /// filtering, logging, and port checks BEFORE forwarding. Optional basic
+    /// auth: http://user:pass@host:8080. Only the http scheme is supported.
+    #[arg(long, value_name = "URL")]
+    proxy_upstream: Option<String>,
+
+    /// Host that BYPASSES the upstream proxy and is connected to directly, like
+    /// NO_PROXY. Only meaningful together with --proxy-upstream. Suffix matching:
+    /// "example.com" covers all its subdomains. Can be specified multiple times.
+    /// When set, overrides proxy.upstream_no_proxy in config; the ambient
+    /// NO_PROXY/no_proxy environment is always merged on top. cplt still enforces
+    /// all domain, port, and SSRF filtering — the host is just connected directly.
+    #[arg(long = "proxy-upstream-no-proxy", value_name = "DOMAIN")]
+    proxy_upstream_no_proxy: Vec<String>,
 
     /// Allow connections to this domain even if it resolves to a private/internal IP.
     /// Use for corporate intranet services such as internal MCP servers.
@@ -160,6 +248,11 @@ struct Cli {
     /// Can be specified multiple times.
     #[arg(long = "allow-write", value_name = "PATH")]
     allow_write: Vec<PathBuf>,
+
+    /// Allow the agent to access a Unix domain socket path (e.g. for LSP server or Docker).
+    /// Can be specified multiple times.
+    #[arg(long = "allow-socket", value_name = "PATH")]
+    allow_socket: Vec<PathBuf>,
 
     /// Block access to a specific path, even if it would normally be allowed.
     /// Deny rules always win over allow rules. Use this to protect sensitive
@@ -189,12 +282,30 @@ struct Cli {
     #[arg(long)]
     allow_localhost_any: bool,
 
+    // The paired --allow-*/--no-allow-* preset toggles below (localhost-any,
+    // env-files, lifecycle-scripts, docker, tmp-exec) deliberately do NOT use
+    // clap `conflicts_with`. This matches the convention for every paired
+    // toggle in this tool (--with-proxy/--no-proxy, --quiet/--no-quiet, …):
+    // contradictions are resolved by `FeatureToggle::from_pair`, where OFF
+    // wins if both are passed. Off-wins is the safe default for a security
+    // tool — a stray `--allow-*` can never silently re-enable a toggle the
+    // user also disabled — so we accept the pair rather than erroring on it.
+    /// Force localhost-any off, overriding a permissive/full-trust preset or a
+    /// config value. Use with --preset to opt out of just this toggle.
+    #[arg(long)]
+    no_allow_localhost_any: bool,
+
     /// Allow the agent to read, write, and delete .env files, private keys
     /// (.pem, .key), and other sensitive files in the project directory.
     /// These are blocked by default because they often contain secrets that
     /// a rogue agent could exfiltrate or destroy.
     #[arg(long)]
     allow_env_files: bool,
+
+    /// Force env-file access off, overriding a full-trust preset or a config
+    /// value. Use with --preset to opt out of just this toggle.
+    #[arg(long)]
+    no_allow_env_files: bool,
 
     /// Pass an additional environment variable through to the sandbox.
     /// By default, only a safe allowlist of env vars is passed (PATH, HOME,
@@ -229,6 +340,11 @@ esbuild native, etc.) and `npm install` fails without it. Prefer using
     )]
     allow_lifecycle_scripts: bool,
 
+    /// Force lifecycle scripts off, overriding a permissive/full-trust preset or
+    /// a config value. Use with --preset to opt out of just this toggle.
+    #[arg(long)]
+    no_allow_lifecycle_scripts: bool,
+
     /// Allow GPG commit/tag signing inside the sandbox (DANGEROUS).
     /// Exposes the GPG agent socket — enables signing AND decryption requests.
     /// Private keys remain protected — only the public keyring and agent
@@ -249,6 +365,16 @@ esbuild native, etc.) and `npm install` fails without it. Prefer using
     #[arg(long)]
     allow_jvm_attach: bool,
 
+    /// Allow MSBuild worker-node unix sockets in /tmp.
+    /// Needed for `dotnet build`, which forks worker nodes that communicate
+    /// with the client over a Unix domain socket at /tmp/MSBuild<PID>.
+    /// This does NOT allow the persistent MSBuild Server (MSBuildServer-<hash>),
+    /// which stays blocked; reuse of that server is also disabled via
+    /// DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1. SSH agent and all other unix
+    /// sockets remain blocked.
+    #[arg(long)]
+    allow_msbuild: bool,
+
     /// Allow Docker/Colima/OrbStack access inside the sandbox (DANGEROUS).
     #[arg(
         long,
@@ -264,6 +390,11 @@ Only enable if you trust the agent to manage containers and understand
 that Docker volume mounts are an escape hatch from the sandbox."
     )]
     allow_docker: bool,
+
+    /// Force Docker access off, overriding a full-trust preset or a config
+    /// value. Use with --preset to opt out of just this toggle.
+    #[arg(long)]
+    no_allow_docker: bool,
 
     /// Allow process execution from system temp directories (DANGEROUS).
     /// Prefer --scratch-dir which creates a controlled executable temp dir.
@@ -281,6 +412,11 @@ directory. Only use --allow-tmp-exec as a last resort when --scratch-dir is
 insufficient (e.g., third-party tools that hardcode /tmp for executables)."
     )]
     allow_tmp_exec: bool,
+
+    /// Force tmp exec off, overriding a permissive/full-trust preset or a config
+    /// value. Use with --preset to opt out of just this toggle.
+    #[arg(long)]
+    no_allow_tmp_exec: bool,
 
     /// Allow process execution from a specific ~/Library/Caches subdirectory.
     /// By default, exec is blocked from ~/Library/Caches to prevent binary-drop
@@ -342,6 +478,20 @@ the attack surface. Prefer --allow-cache-exec with specific subdirs (e.g.,
     /// Disable git push prevention (overrides config file setting).
     #[arg(long)]
     no_git_guard: bool,
+
+    /// Use Bubblewrap for namespace isolation on Linux (auto-detect if not specified).
+    /// Provides defense-in-depth: PID, mount, IPC, UTS, cgroup, and user namespaces
+    /// plus a private /tmp, on top of Landlock + seccomp-BPF. The host network is
+    /// shared so proxy-based filtering keeps working. Falls back to Landlock+seccomp
+    /// if bwrap is unavailable. Only effective on Linux — ignored on macOS.
+    #[arg(long)]
+    use_bubblewrap: bool,
+
+    /// Disable Bubblewrap namespace isolation even if available (Linux only).
+    /// Falls back to Landlock + seccomp-BPF. Use when Bubblewrap causes compatibility
+    /// issues with specific tools or environments.
+    #[arg(long)]
+    no_bubblewrap: bool,
 
     /// Skip the startup check that verifies the sandbox is working.
     /// The check runs a quick test command inside the sandbox to confirm
@@ -414,18 +564,29 @@ the attack surface. Prefer --allow-cache-exec with specific subdirs (e.g.,
     #[arg(long)]
     no_quiet: bool,
 
+    /// Suppress the post-session project-change audit report.
+    /// By default, after the sandboxed agent exits, cplt prints a trustworthy
+    /// summary of the net file changes made during the session (measured from
+    /// outside the sandbox against a pinned baseline commit). Use this to skip
+    /// it. Can also be set in config: sandbox.audit = false.
+    /// The report is also suppressed under --quiet.
+    #[arg(long)]
+    no_audit: bool,
+
     // --- Copilot pass-through flags ---
     // These are forwarded directly to the copilot process for convenience,
     // avoiding the need for -- when using common session-level flags.
     // Ignored when --agent is anything except Copilot.
-    /// Resume a previous Copilot session. Use --resume to pick interactively,
+    /// Resume a previous session. Use --resume to pick interactively,
     /// or --resume=NAME to resume a specific session by name or ID.
-    /// Copilot-only (ignored for other agents).
+    /// Supported for Copilot (--resume), OpenCode (maps to --session),
+    /// and Antigravity (maps to --conversation). Ignored for other agents.
     #[arg(long, value_name = "SESSION", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     resume: Option<String>,
 
-    /// Resume the most recent Copilot session in this directory.
-    /// Copilot-only (ignored for other agents).
+    /// Resume the most recent session in this directory.
+    /// Supported for Copilot, OpenCode, and Antigravity (--continue).
+    /// Ignored for other agents.
     #[arg(long = "continue", conflicts_with = "resume")]
     continue_session: bool,
 
@@ -453,12 +614,41 @@ the attack surface. Prefer --allow-cache-exec with specific subdirs (e.g.,
 enum Command {
     /// Manage cplt configuration.
     ///
-    /// Validate, inspect, or initialize your config file.
-    /// Config is stored at ~/.config/cplt/config.toml (override with CPLT_CONFIG).
+    /// cplt reads config from `~/.config/cplt/config.toml` by default
+    /// (override with `CPLT_CONFIG`).
+    ///
+    /// Use `cplt config explain` to learn what each key does, `show` to see the
+    /// merged result, `set` to save values, and `validate` to catch typos early.
+    ///
+    /// Use `--repo` with `config set` for project-specific permissions that
+    /// should live in `.cplt.toml`, then approve them with `cplt trust`.
+    #[command(after_help = "\
+QUICK START:
+  cplt config explain
+    List all keys with their descriptions, current values, and set commands.
+
+  cplt config explain sandbox.allow_docker
+    Learn what a specific key does before enabling it.
+
+  cplt config show
+    Show the merged config file + defaults.
+
+  cplt config set sandbox.quiet true
+    Save a value without editing TOML.
+
+  cplt config validate
+    Catch typos and type errors before launch.
+")]
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
+
+    /// Browse and edit global and repository settings interactively.
+    ///
+    /// Uses the same validation and TOML persistence as `cplt config set`.
+    /// Requires an interactive terminal; use `cplt config` in scripts and CI.
+    Settings,
 
     /// Update cplt to the latest release.
     ///
@@ -475,6 +665,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// Update subscribed blocklists (issue #144, Phase 1).
+    ///
+    /// Fetches, SHA256-verifies (when pinned), and caches every blocklist under
+    /// [proxy.subscriptions] in your global config, then reports a per-list
+    /// result. Cached lists are UNIONed into the effective blocklist on the next
+    /// run. Tighten-only and fail-open: a fetch failure keeps the last-good
+    /// cache; a pinned-hash mismatch rejects the download (tamper) and keeps the
+    /// last-good cache. Subscriptions are global-only — a repo cannot add one.
+    #[command(name = "update-lists")]
+    UpdateLists,
 
     /// Manage per-repo trust for .cplt.toml permissions.
     ///
@@ -522,6 +723,70 @@ enum Command {
     /// and sandbox-critical paths. Exits 0 if all critical checks pass.
     Doctor,
 
+    /// Verify & explain sandbox enforcement.
+    ///
+    /// Runs probes inside the REAL resolved sandbox/proxy (the same policy the
+    /// agent would get) and reports, for each, whether cplt allows or blocks it
+    /// AND why + the exact fix. Honours the policy-affecting flags — put them
+    /// before `check`, e.g. `cplt --preset strict check`.
+    ///
+    /// With no subcommand it runs a battery demonstrating enforcement and exits
+    /// non-zero if the sandbox is NOT enforcing (useful in CI).
+    ///
+    /// EXAMPLES:
+    ///   cplt check
+    ///     Enforcement battery + one-line verdict.
+    ///   cplt --preset strict check --json
+    ///     Machine-readable battery for CI.
+    ///   cplt check path ~/.ssh/id_rsa
+    ///     Probe a filesystem path (read, and --write).
+    ///   cplt check net evil.example
+    ///     Probe a domain against the proxy policy.
+    ///   cplt check exec docker
+    ///     Report whether a command would run or is gated.
+    #[command(after_help = "\
+NOTE:
+  Probes reflect cplt's resolved policy. A passing network probe means
+  \"cplt is not blocking this\" — not that the host is up or that an
+  arbitrary agent action would behave identically.")]
+    Check {
+        #[command(subcommand)]
+        target: Option<CheckTarget>,
+
+        /// Emit machine-readable JSON instead of the human report.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
+    /// Run an arbitrary command inside the sandbox.
+    ///
+    /// Uses the same sandbox as `--agent shell`: filesystem isolation,
+    /// env filtering, network proxy, etc.
+    ///
+    /// stdin/stdout/stderr are passed through transparently.
+    /// Exit code is forwarded from the child process.
+    /// No startup banner or confirmation prompt — clean for piping and aliases.
+    ///
+    /// All top-level cplt flags work: --project-dir, --allow-read, --with-proxy, etc.
+    ///
+    /// EXAMPLES:
+    ///   cplt exec -- npm install
+    ///   cplt exec --allow-lifecycle-scripts -- npm install
+    ///   cplt exec --project-dir /path/to/repo -- make build
+    ///   cplt exec -c "npm install && npm test"
+    ///   alias npm="cplt exec -- npm"
+    Exec {
+        /// Run CMD via the shell interpreter ($SHELL -c CMD).
+        /// Useful for shell built-ins and compound commands.
+        /// Example: cplt exec -c "npm install && npm test"
+        #[arg(short = 'c', value_name = "CMD", conflicts_with = "cmd")]
+        shell_cmd: Option<String>,
+
+        /// The command and its arguments (everything after --).
+        #[arg(last = true, value_name = "CMD")]
+        cmd: Vec<String>,
+    },
+
     /// [internal] Evaluate a gh command against the proxy policy.
     ///
     /// Called by the gh wrapper script inside the sandbox. Not intended
@@ -532,6 +797,10 @@ enum Command {
         /// Path to the real gh binary.
         #[arg(long)]
         real_gh: PathBuf,
+
+        /// Repository scope captured before the sandboxed agent started.
+        #[arg(long)]
+        repo_scope: Option<String>,
 
         /// Enforcement mode: block, warn, or audit.
         #[arg(long, default_value = "block")]
@@ -603,6 +872,45 @@ enum Command {
         /// git arguments to evaluate and potentially pass through.
         #[arg(last = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckTarget {
+    /// Probe filesystem access to PATH inside the sandbox.
+    ///
+    /// Runs a hermetic read (and, with --write, a write) probe inside the real
+    /// sandbox and reports allowed/blocked + why + the fix. Reads nothing from
+    /// the file and never mutates user state.
+    Path {
+        /// The path to probe (file or directory).
+        path: PathBuf,
+
+        /// Also probe write access (creates and removes a probe file for
+        /// directories; append-opens an existing file without writing bytes).
+        #[arg(long)]
+        write: bool,
+    },
+
+    /// Probe a CONNECT to DOMAIN[:PORT] under the resolved proxy policy.
+    ///
+    /// Blocked targets never leave cplt. An allowed target additionally gets a
+    /// real outbound connection attempt to confirm reachability (skip with
+    /// --no-connect for a static, policy-only answer).
+    Net {
+        /// Target as `domain` or `domain:port` (default port 443).
+        target: String,
+
+        /// Explain from policy only — do not make any outbound connection.
+        #[arg(long)]
+        no_connect: bool,
+    },
+
+    /// Report whether CMD would run, is guard-blocked, or needs an allow_*.
+    Exec {
+        /// The command and its arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
     },
 }
 
@@ -679,9 +987,23 @@ enum ConfigAction {
 
     /// Explain what config keys do.
     ///
-    /// Without arguments, lists all keys with descriptions.
-    /// With a key, shows detailed info for that key.
-    /// Example: cplt config explain sandbox.quiet
+    /// Without a key, lists all keys grouped by section.
+    /// With a key, shows the description, current value, default, and the
+    /// matching `cplt config set ...` command.
+    #[command(after_help = "\
+EXAMPLES:
+  cplt config explain
+    Browse all config keys by section.
+
+  cplt config explain sandbox.allow_jvm_attach
+    See why Gradle/MockK/Mockito inline mocking may need JVM attach.
+
+  cplt config explain sandbox.allow_docker
+    See why Docker access is treated as dangerous.
+
+  cplt config explain allow.read
+    Learn how repeated values are merged.
+")]
     Explain {
         /// Config key to explain (omit to list all)
         key: Option<String>,
@@ -840,6 +1162,63 @@ fn canonicalize_deny_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// Grant sandbox access to tool paths relocated via env vars (e.g. `GOPATH`,
+/// `CARGO_HOME`, `NODE_PATH`).
+///
+/// cplt allowlists each tool's *default* directory (e.g. `~/go`, `~/.cargo`),
+/// but when a user overrides one of these env vars to a custom path and that
+/// value is passed into the sandbox, the custom path is not in the allow set,
+/// so builds fail (e.g. `GOPATH=/custom` → `go build` cannot write there).
+///
+/// We read the *parent* process env (the well-known tool vars all reach the
+/// sandbox via the env allowlist), compute the implied read/write paths, then
+/// canonicalize and drop any that don't exist — Landlock requires an existing
+/// path to open, and macOS SBPL rules for missing paths are inert. Paths are
+/// merged into `allow_read`/`allow_write`, which the backends already handle;
+/// this only ever *adds* access.
+fn merge_tool_path_env_overrides(resolved: &mut config::Resolved, home: &Path) {
+    // Read only the handful of recognized tool-path vars rather than snapshotting
+    // the entire parent environment — no need to copy unrelated secrets (tokens,
+    // credentials) into a Vec just to inspect a fixed, small set of names.
+    let env: Vec<(String, String)> = cplt::sandbox::TOOL_PATH_ENV_VARS
+        .iter()
+        .filter_map(|tv| {
+            std::env::var(tv.name)
+                .ok()
+                .map(|v| (tv.name.to_string(), v))
+        })
+        .collect();
+    for ovr in cplt::sandbox::tool_path_env_overrides(&env, home) {
+        // canonicalize() also serves as the existence check: a missing path errors.
+        let Ok(path) = std::fs::canonicalize(&ovr.path) else {
+            continue;
+        };
+        // Security guard: an ambient tool-path env var (exported long ago for
+        // unrelated reasons, or injected via a repo config / --pass-env) must
+        // never widen the sandbox to an unsafe root or to HOME/its ancestors —
+        // e.g. GOPATH=$HOME would make the whole home dir writable, GOPATH=/ the
+        // whole filesystem. canonicalize() above has already resolved any `..`,
+        // so this is the single choke point where the effective grant is vetted.
+        // Applies to read grants too (read access to `/` or `$HOME` over-grants).
+        if !cplt::sandbox::tool_override_path_is_safe(&path, home) {
+            ui::warn(&format!(
+                "Ignoring {} = {}: resolves to an unsafe root or HOME and would defeat the sandbox",
+                ovr.name,
+                path.display()
+            ));
+            continue;
+        }
+        let target = if ovr.write {
+            &mut resolved.allow_write
+        } else {
+            &mut resolved.allow_read
+        };
+        if !target.contains(&path) {
+            target.push(path);
+        }
+    }
+}
+
 /// Resolved configuration, paths, and agent info needed by the sandbox.
 #[allow(dead_code)] // unapproved_proposals is consumed by the warning block in resolve_context
 struct ResolvedContext {
@@ -852,10 +1231,11 @@ struct ResolvedContext {
 }
 
 /// Load config, merge CLI flags, resolve paths, detect agent, print info messages.
-fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
+fn resolve_context(cli: &Cli, check_mode: bool) -> anyhow::Result<ResolvedContext> {
     // Canonicalize CLI paths for consistency with config path handling
     let cli_allow_read = canonicalize_paths(&cli.allow_read, "--allow-read");
     let cli_allow_write = canonicalize_paths(&cli.allow_write, "--allow-write");
+    let cli_allow_socket = canonicalize_paths(&cli.allow_socket, "--allow-socket");
     let cli_deny_paths = canonicalize_deny_paths(&cli.deny_paths)?;
 
     let (cfg, config_path) = match config::Config::load_file() {
@@ -864,10 +1244,18 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
         Err(e) => bail!("{e}"),
     };
     let mut resolved = match cfg.merge(config::CliFlags {
+        preset: cli.preset,
         proxy: config::FeatureToggle::from_pair(cli.with_proxy, cli.no_proxy),
+        proxy_forced: config::FeatureToggle::from_pair(cli.proxy_forced, cli.no_proxy_forced),
         proxy_port: cli.proxy_port,
         blocked_domains: cli.blocked_domains.clone(),
         allowed_domains: cli.allowed_domains.clone(),
+        // --default-allowlist enables, --allow-all-domains disables (off wins).
+        default_allowlist: config::FeatureToggle::from_pair(
+            cli.default_allowlist,
+            cli.allow_all_domains,
+        ),
+        allow_all_domains: cli.allow_all_domains,
         proxy_log_file: cli.proxy_log.clone(),
         proxy_log_level: match cli.proxy_log_level.as_deref() {
             Some(s) => match s.parse::<crate::proxy::ProxyLogLevel>() {
@@ -876,28 +1264,47 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
             },
             None => None,
         },
+        proxy_timeout: cli.proxy_timeout,
+        proxy_upstream: cli.proxy_upstream.clone(),
+        proxy_upstream_no_proxy: cli.proxy_upstream_no_proxy.clone(),
         allow_private_domains: cli.allow_private_domains.clone(),
         allow_read: cli_allow_read,
         allow_write: cli_allow_write,
+        allow_socket: cli_allow_socket,
         deny_paths: cli_deny_paths,
         allow_ports: cli.allow_ports.clone(),
         allow_localhost: cli.allow_localhost.clone(),
-        allow_localhost_any: cli.allow_localhost_any,
-        allow_env_files: cli.allow_env_files,
+        allow_localhost_any: config::FeatureToggle::from_pair(
+            cli.allow_localhost_any,
+            cli.no_allow_localhost_any,
+        ),
+        allow_env_files: config::FeatureToggle::from_pair(
+            cli.allow_env_files,
+            cli.no_allow_env_files,
+        ),
         no_validate: cli.no_validate,
         pass_env: cli.pass_env.clone(),
         inherit_env: cli.inherit_env,
-        allow_lifecycle_scripts: cli.allow_lifecycle_scripts,
+        allow_lifecycle_scripts: config::FeatureToggle::from_pair(
+            cli.allow_lifecycle_scripts,
+            cli.no_allow_lifecycle_scripts,
+        ),
         allow_gpg_signing: cli.allow_gpg_signing,
         deny_clipboard: cli.deny_clipboard,
         allow_jvm_attach: cli.allow_jvm_attach,
-        allow_docker: cli.allow_docker,
-        allow_tmp_exec: cli.allow_tmp_exec,
+        allow_msbuild: cli.allow_msbuild,
+        // Config-only opt-in; no CLI flag.
+        gradle_init: false,
+        allow_docker: config::FeatureToggle::from_pair(cli.allow_docker, cli.no_allow_docker),
+        allow_tmp_exec: config::FeatureToggle::from_pair(cli.allow_tmp_exec, cli.no_allow_tmp_exec),
         allow_cache_exec: cli.allow_cache_exec.clone(),
         allow_cache_exec_any: cli.allow_cache_exec_any,
         allow_browser: cli.allow_browser,
         scratch: config::FeatureToggle::from_pair(cli.scratch_dir, cli.no_scratch_dir),
+        use_bubblewrap: config::FeatureToggle::from_pair(cli.use_bubblewrap, cli.no_bubblewrap),
         quiet: config::FeatureToggle::from_pair(cli.quiet, cli.no_quiet),
+        // Audit is on by default; only --no-audit forces it off from the CLI.
+        audit: config::FeatureToggle::from_pair(false, cli.no_audit),
         yes: config::FeatureToggle::from_pair(cli.yes, cli.no_yes),
         gh_guard: config::FeatureToggle::from_pair(cli.gh_guard, cli.no_gh_guard),
         git_push_prevention: config::FeatureToggle::from_pair(cli.git_guard, cli.no_git_guard),
@@ -967,10 +1374,32 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
                 // Check trust store — validate content hash
                 if let Some(t) = trust::load_trust(&project_dir) {
                     let current_hash = trust::proposal_content_hash(&loaded.config.propose);
-                    if !t.accepted.content_hash.is_empty()
-                        && t.accepted.content_hash != current_hash
-                    {
-                        // Proposals changed since approval — invalidate
+                    // Finding 4: the trust file is keyed on the git origin URL, which
+                    // the repo can forge (`git remote set-url origin <victim>` + copy
+                    // the victim's approved [propose] block so the content hash matches
+                    // too). Bind the approval to the local checkout path: a matching
+                    // fingerprint presented from a DIFFERENT path is NOT auto-trusted,
+                    // defeating the confused-deputy escalation.
+                    if !trust::approved_path_matches(&t, &project_dir) {
+                        if !resolved.quiet {
+                            let where_approved = if t.repo.path.is_empty() {
+                                "an unrecorded location".to_string()
+                            } else {
+                                t.repo.path.clone()
+                            };
+                            ui::warn(&format!(
+                                ".cplt.toml for this remote was approved at a different path ({where_approved}) — \
+                                 not auto-trusting here. Re-approve with `cplt trust accept`.",
+                            ));
+                        }
+                        Vec::new()
+                    }
+                    // Treat a legacy empty stored hash as STALE (see approval_is_stale):
+                    // it pins nothing, so applying its keys against arbitrary proposal
+                    // *values* with no re-prompt would be unsafe.
+                    else if trust::approval_is_stale(&t.accepted.content_hash, &current_hash) {
+                        // Proposals changed since approval (or a legacy unpinned
+                        // entry) — invalidate and require re-approval.
                         if !resolved.quiet {
                             ui::warn(
                                 ".cplt.toml permissions changed since last approval — re-approve with `cplt trust accept`",
@@ -1016,6 +1445,19 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
         }
     }
 
+    // Reconcile proxy.forced vs allow_localhost_any (#53). Done here, after all
+    // sources (CLI, user config, repo proposal) are merged, so every downstream
+    // consumer — the startup summary and the sandbox policy — sees the resolved
+    // value. proxy.forced supersedes allow_localhost_any (forces it off) rather
+    // than erroring, so the feature stays usable where allow_localhost_any is set.
+    if resolved.reconcile_proxy_forced() {
+        ui::warn(
+            "proxy.forced is active: ignoring allow_localhost_any — all outbound traffic \
+             must go through the proxy. Allowing any localhost port would disable kernel \
+             network restriction and defeat forced egress.",
+        );
+    }
+
     // Show unapproved permissions warning (non-fatal — deny-default keeps us safe)
     if !unapproved_proposals.is_empty() && !resolved.quiet {
         ui::warn(&format!(
@@ -1059,6 +1501,21 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
                     // Default to Copilot so they work without anything installed.
                     if cli.print_profile || cli.doctor {
                         agent::Agent::Copilot
+                    } else if check_mode {
+                        // `cplt check` is a diagnostic: users run it precisely when
+                        // unsure what's installed, so it must not hard-require an
+                        // agent binary. With no --agent and nothing auto-detected,
+                        // fall back to the always-available Shell profile (uses
+                        // $SHELL / /bin/sh, no external binary) rather than erroring.
+                        // Printed even under check's default --quiet: it explains
+                        // which profile is being reported. Goes to stderr, so it
+                        // never contaminates --json output on stdout.
+                        ui::info(
+                            "check: no agent specified/detected — checking the 'shell' \
+                             sandbox profile (pass --agent <name> to check a specific \
+                             agent's policy)",
+                        );
+                        agent::Agent::Shell
                     } else {
                         bail!(
                             "No supported AI coding agent found in PATH. \
@@ -1068,7 +1525,8 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
                              [cplt]   Gemini CLI:  npm i -g @google/gemini-cli\n\
                              [cplt]   Antigravity: https://antigravity.google/docs/cli-getting-started\n\
                              [cplt]   Pi:          npm i -g @earendil-works/pi-coding-agent\n\
-                             [cplt] Or specify explicitly: cplt --agent copilot|opencode|gemini|antigravity|pi|shell"
+                             [cplt]   Claude Code: npm i -g @anthropic-ai/claude-code\n\
+                             [cplt] Or specify explicitly: cplt --agent copilot|opencode|gemini|antigravity|pi|claude|shell"
                         );
                     }
                 }
@@ -1087,15 +1545,28 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
         let has_api_key = hints.iter().any(|key| {
             parent_env.iter().any(|(k, _)| k == *key) && resolved.pass_env.iter().any(|v| v == *key)
         });
-        if !has_api_key && !resolved.inherit_env && !hints.is_empty() {
+        // Claude Code is OAuth-first: its subscription token lives in the granted
+        // config dir (or macOS Keychain), so it authenticates with no env var —
+        // same as Copilot. Don't nag about API keys; Claude prompts for login
+        // itself when unauthenticated. The hints stay for users who deliberately
+        // route via API/Bedrock/Vertex (documented in the README).
+        let oauth_first = active_agent == agent::Agent::Claude;
+        if !has_api_key && !resolved.inherit_env && !hints.is_empty() && !oauth_first {
             ui::warn(&format!(
                 "No API keys passed. {} needs auth — either:",
                 active_agent.display_name()
             ));
+            // Prefer showing a hint for a key that's already in the parent env
+            // (user has it set but forgot --pass-env). Fall back to the first hint.
+            let hint_to_show = hints
+                .iter()
+                .find(|key| parent_env.iter().any(|(k, _)| k == *key))
+                .copied()
+                .unwrap_or(hints[0]);
             ui::warn(&format!(
                 "  cplt --agent {} --pass-env {}",
                 active_agent.binary_name(),
-                hints[0]
+                hint_to_show
             ));
             if active_agent == agent::Agent::OpenCode {
                 ui::warn("  or use /connect in OpenCode with your GitHub Copilot subscription");
@@ -1139,11 +1610,158 @@ fn resolve_context(cli: &Cli) -> anyhow::Result<ResolvedContext> {
 
 /// Start the CONNECT proxy if enabled, returning the handle for RAII ownership.
 /// Updates `resolved.proxy_port` with the actual bound port.
+/// Print the observed domain set (from `--observe-domains`) to stderr as a
+/// ready-to-paste allowlist, and optionally write the bare list to `out_file`.
+///
+/// Always prints regardless of `--quiet`: observe-domains is an explicit
+/// diagnostic whose result is the entire purpose of the run. Subdomains are NOT
+/// auto-collapsed — folding e.g. `api.githubcopilot.com` +
+/// `proxy.githubcopilot.com` to `githubcopilot.com` needs a registrable-domain
+/// (public-suffix) heuristic that would risk over-broadening the allowlist, so
+/// the raw observed hosts are emitted and the note points out that the matcher
+/// is exact-or-subdomain and a parent can be substituted by hand.
+fn emit_observed_domains(
+    agent_label: &str,
+    observed: &[proxy::ObservedDomain],
+    out_file: Option<&Path>,
+) {
+    let count = observed.len();
+    eprintln!(
+        "[cplt] observe-domains: {count} domain{} contacted by {agent_label} this session",
+        if count == 1 { "" } else { "s" }
+    );
+    eprintln!("# add to allowed_domains (or src/agent.rs default_allowed_domains):");
+    eprintln!("# bare hosts, exact-or-subdomain match; collapse subdomains to a parent by hand");
+    eprintln!("# e.g. api.githubcopilot.com + proxy.githubcopilot.com -> githubcopilot.com");
+    for o in observed {
+        // In pure observe (allow-all) mode every entry is Allowed and prints
+        // bare. A Blocked entry can only appear if an allowlist was somehow
+        // active; flag it so it is not pasted blindly.
+        match o.verdict {
+            proxy::DomainVerdict::Allowed => eprintln!("{}", o.host),
+            proxy::DomainVerdict::Blocked => eprintln!("{}  # BLOCKED this run", o.host),
+        }
+    }
+
+    if let Some(path) = out_file {
+        // The out-file is meant to be a ready-to-use allowlist, so it must
+        // contain ONLY hosts that were actually PERMITTED. In observe mode
+        // domain filtering is off, but port policy / blocklist / private-IP
+        // guards still enforce — a host refused by those is recorded Blocked.
+        // Skip Blocked entries here so a user scripting off --observe-domains-out
+        // never pastes a policy-blocked host into their allowlist. (The stderr
+        // output above still lists Blocked hosts annotated '# BLOCKED this run'.)
+        // If every entry was Blocked the out-file is written empty, which is a
+        // valid allowlist.
+        let allowed: Vec<&str> = observed
+            .iter()
+            .filter(|o| o.verdict == proxy::DomainVerdict::Allowed)
+            .map(|o| o.host.as_str())
+            .collect();
+        let written = allowed.len();
+        let body: String = allowed.iter().map(|h| format!("{h}\n")).collect();
+        match std::fs::write(path, body) {
+            Ok(()) => eprintln!(
+                "[cplt] observe-domains: wrote {written} domains to {}",
+                path.display()
+            ),
+            Err(e) => ui::warn(&format!(
+                "observe-domains: cannot write {}: {e}",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// The domain-allowlist resolution decision for a run.
+///
+/// Extracted as a pure function so the security-critical no-leak invariant can
+/// be unit-tested in isolation: the observe-mode allow-all override is
+/// **flag-gated** — it can only null the allowlist when `--observe-domains` is
+/// set — and it touches **only** the domain allowlist, never port/SSRF policy
+/// (which are resolved elsewhere and not visible here). A run with no override
+/// keeps its configured / default allowlist and enforcement is preserved.
+struct DomainAllowlistDecision {
+    /// Whether the explicit `allowed_domains` file is consulted this run.
+    /// `false` = allow-all (the file is dropped, no domain enforcement from it).
+    use_allowed_file: bool,
+    /// Whether the agent's built-in default allowlist contributes this run.
+    use_default_allowlist: bool,
+    /// Whether the proxy must be forced on (observe mode needs a choke point to
+    /// record CONNECTs even if the user disabled the proxy).
+    force_proxy_on: bool,
+}
+
+/// Compute the domain-allowlist decision from the two allow-all escape hatches
+/// and whether the agent default allowlist is enabled.
+///
+/// `--observe-domains` forces allow-all exactly like `--allow-all-domains`
+/// (drops both the configured file and the agent defaults so the FULL contacted
+/// set is observed) and additionally forces the proxy on. Both overrides are
+/// flag-gated: with neither flag set the configured / default allowlist stands.
+fn resolve_domain_allowlist_decision(
+    observe_domains: bool,
+    allow_all_domains: bool,
+    default_allowlist_enabled: bool,
+) -> DomainAllowlistDecision {
+    let observe_allow_all = observe_domains;
+    DomainAllowlistDecision {
+        use_allowed_file: !(allow_all_domains || observe_allow_all),
+        use_default_allowlist: default_allowlist_enabled && !observe_allow_all,
+        force_proxy_on: observe_domains,
+    }
+}
+
 fn start_proxy_if_enabled(
     resolved: &mut config::Resolved,
     cli: &Cli,
     config_path: Option<&PathBuf>,
+    active_agent: agent::Agent,
 ) -> anyhow::Result<Option<proxy::ProxyHandle>> {
+    // Proxy-forced (#53): the proxy is mandatory. `with_proxy` defaults to true,
+    // so the only way it is false here is an explicit disable (--no-proxy or
+    // proxy.enabled = false) — that conflicts with --proxy-forced. Reject it
+    // rather than silently picking a side, then force the proxy on so the
+    // fail-closed start path below applies.
+    if resolved.proxy_forced {
+        // proxy.forced vs allow_localhost_any is reconciled earlier in
+        // resolve_context (proxy.forced wins, allow_localhost_any forced off).
+        // The remaining incompatibility is an explicitly disabled proxy.
+        if !resolved.with_proxy {
+            bail!(
+                "conflicting options: --proxy-forced requires the proxy, but it was \
+                 explicitly disabled (--no-proxy or proxy.enabled = false). \
+                 Remove one of them."
+            );
+        }
+        resolved.with_proxy = true;
+    }
+
+    // Domain-allowlist resolution (security-critical, see
+    // resolve_domain_allowlist_decision): the observe-mode allow-all override is
+    // flag-gated and touches only the domain allowlist. Computed once here and
+    // consumed both to force the proxy on (discovery choke point) and to null
+    // the effective allowlist below.
+    let allowlist_decision = resolve_domain_allowlist_decision(
+        cli.observe_domains,
+        resolved.allow_all_domains,
+        resolved.default_allowlist,
+    );
+
+    // Discovery mode (--observe-domains): force the proxy ON so there is a choke
+    // point to record CONNECTs, even if the user disabled it. The allow-all
+    // override (empty effective allowlist) is applied below where the allowlist
+    // is computed. Print the mandatory warning that this run does NOT enforce
+    // domain filtering.
+    if allowlist_decision.force_proxy_on {
+        resolved.with_proxy = true;
+        ui::warn("observe-domains: proxy in allow-all mode; all traffic permitted and recorded");
+        ui::warn(
+            "observe-domains: this run does NOT enforce domain filtering \
+             (overrides --preset strict / --default-allowlist / configured allowlist)",
+        );
+    }
+
     if !resolved.with_proxy || cli.print_profile {
         return Ok(None);
     }
@@ -1168,16 +1786,49 @@ fn start_proxy_if_enabled(
         PathBuf::from("/dev/null/no-blocklist")
     });
 
-    // Validate domain allowlist at startup (fail-closed: abort if unreadable)
-    let allowed_domains_file = resolved.allowed_domains.clone();
+    // Escape hatch (#52): --allow-all-domains forces allow-all for this run,
+    // disabling BOTH the agent default allowlist and any explicit
+    // allowed_domains file. `resolved.default_allowlist` was already forced off
+    // in the config merge when --allow-all-domains is set.
+    // --observe-domains forces allow-all exactly like --allow-all-domains: no
+    // allowlist file and (below) no agent default allowlist, so nothing is
+    // blocked and the FULL contacted set is observed. This must override any
+    // configured allowlist, not combine with it (fail-closed would hide domains).
+    let allowed_domains_file = if allowlist_decision.use_allowed_file {
+        resolved.allowed_domains.clone()
+    } else {
+        None
+    };
+
+    // Fail-closed networking (#52): when proxy.default_allowlist is on, the
+    // effective allowlist is the running agent's built-in defaults, which the
+    // proxy MERGES with the user's allowed_domains file. Empty vec = feature
+    // off, so the proxy keeps today's allow-all behaviour unchanged.
+    let default_allowlist: Vec<String> = if allowlist_decision.use_default_allowlist {
+        active_agent
+            .default_allowed_domains()
+            .iter()
+            .map(|d| (*d).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Validate domain allowlist file at startup (fail-closed: abort if
+    // unreadable) and capture the user-configured domains for the policy report.
+    let mut configured_domains: Vec<String> = Vec::new();
     if let Some(ref path) = allowed_domains_file {
         if path.exists() {
             match proxy::parse_domain_file(path) {
                 Ok(domains) => {
-                    if !resolved.quiet {
+                    configured_domains = domains;
+                    // Only print the legacy "N from FILE" line when the default
+                    // allowlist is off; otherwise the "Domain policy" line below
+                    // gives the complete, merged picture.
+                    if !resolved.quiet && default_allowlist.is_empty() {
                         ui::info(&format!(
                             "Domain allowlist: {} domains from {}",
-                            domains.len(),
+                            configured_domains.len(),
                             path.display()
                         ));
                     }
@@ -1192,6 +1843,33 @@ fn start_proxy_if_enabled(
         }
     }
 
+    // Report the active fail-closed policy: total permitted domains, and how
+    // many the user added on top of the agent's built-in base. The merge here
+    // mirrors the proxy's own dedup so the count matches what is enforced.
+    if !default_allowlist.is_empty() && !resolved.quiet {
+        let mut merged = default_allowlist.clone();
+        merged.extend(configured_domains.iter().cloned());
+        merged.sort_unstable();
+        merged.dedup();
+        let extra = merged.len().saturating_sub(default_allowlist.len());
+        ui::info(&format!(
+            "Domain policy: {} domains allowed (agent defaults + {} configured)",
+            merged.len(),
+            extra
+        ));
+        ui::info(
+            "Fail-closed: unknown domains are blocked (BLOCKED-ALLOWLIST in the \
+             proxy log). Add to allowed-domains or use --allow-all-domains.",
+        );
+    }
+
+    // Blocklist subscriptions (issue #144, Phase 1): union cached, verified
+    // subscription domains into the effective blocklist. Tighten-only and
+    // fail-open — a fetch/verify failure falls back to the last-good cache (or
+    // empty), and the run is NEVER blocked on the network beyond a bounded
+    // timeout. Empty when no subscriptions are configured (unchanged behaviour).
+    let subscription_blocklist = load_subscription_blocklist(resolved, resolved.quiet);
+
     let port_hint = if resolved.proxy_port == 0 {
         "ephemeral port".to_string()
     } else {
@@ -1204,9 +1882,13 @@ fn start_proxy_if_enabled(
     match proxy::start(proxy::ProxyOptions {
         port: resolved.proxy_port,
         blocked_file,
+        subscription_blocklist,
         allowed_ports: resolved.allow_ports.clone(),
+        allow_localhost_ports: resolved.allow_localhost.clone(),
+        allow_localhost_any: resolved.allow_localhost_any,
         allowed_domains_file,
         allowed_domains_initial: Vec::new(),
+        default_allowlist,
         cli_private_domains: cli.allow_private_domains.clone(),
         config_private_domains: resolved
             .allow_private_domains
@@ -1217,6 +1899,9 @@ fn start_proxy_if_enabled(
         config_file: config_path.cloned(),
         log_file: resolved.proxy_log_file.clone(),
         log_level: resolved.proxy_log_level,
+        timeout: resolved.proxy_timeout,
+        upstream: resolved.proxy_upstream.clone(),
+        upstream_no_proxy: resolved.proxy_upstream_no_proxy.clone(),
     }) {
         Ok(handle) => {
             resolved.proxy_port = handle.port;
@@ -1230,11 +1915,167 @@ fn start_proxy_if_enabled(
             // injected by sandbox_exec::exec() when proxy_port is Some.
             Ok(Some(handle))
         }
-        Err(e) => bail!("Failed to start proxy: {e}"),
+        Err(e) => {
+            // Fail closed under proxy-forced (#53): never fall back to open
+            // networking. Refuse to launch the agent if the mandatory proxy
+            // cannot bind/start.
+            if resolved.proxy_forced {
+                bail!(
+                    "proxy-forced mode: the mandatory proxy failed to start ({e}); \
+                     refusing to launch the agent (fail-closed, no open networking)"
+                );
+            }
+            bail!("Failed to start proxy: {e}")
+        }
     }
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+/// Resolve the effective subscription blocklist domains for a run (issue #144,
+/// Phase 1). Lazily refreshes stale caches when `refresh != manual` (bounded by
+/// the fetch timeout — never hangs the run), prints one-line staleness warnings,
+/// and returns the UNION of cached subscription domains to merge into the
+/// blocklist. Tighten-only and fail-open: any failure falls back to the
+/// last-good cache (or empty). Returns an empty vec when no subscriptions are
+/// configured, so networking is byte-identical to today.
+fn load_subscription_blocklist(resolved: &config::Resolved, quiet: bool) -> Vec<String> {
+    let set = &resolved.proxy_subscriptions;
+    if set.is_empty() {
+        return Vec::new();
+    }
+
+    // Lazy pre-run refresh (no-op under `refresh = "manual"`). Failures fall
+    // through to the cache; we surface tamper (verify) failures loudly.
+    let now = std::time::SystemTime::now();
+    for outcome in subscriptions::refresh_if_stale(set, &subscriptions::curl_fetch_lazy, now) {
+        if let subscriptions::UpdateOutcome::VerifyFailed {
+            url,
+            expected,
+            actual,
+        } = &outcome
+        {
+            ui::warn(&format!(
+                "SHA256 verification failed for blocklist subscription {url}!\n  \
+                 Expected: {expected}\n  Got:      {actual}\n  \
+                 Download may be corrupted or tampered with — keeping the last-good cache."
+            ));
+        }
+    }
+
+    if !quiet {
+        for warning in subscriptions::staleness_warnings(set, now) {
+            ui::warn(&warning);
+        }
+    }
+
+    let domains = subscriptions::load_cached_domains(set);
+    if !quiet && !domains.is_empty() {
+        ui::info(&format!(
+            "Blocklist subscriptions: {} domains from {} list(s)",
+            domains.len(),
+            set.blocklists.len()
+        ));
+    }
+    domains
+}
+
+/// `cplt update-lists`: fetch, verify, and cache all configured blocklist
+/// subscriptions (issue #144, Phase 1 — the explicit refresh path). Reports a
+/// per-list result. Tighten-only + fail-open: a fetch failure keeps the
+/// last-good cache; a pinned-hash mismatch REJECTS the download (tamper) and
+/// keeps the last-good cache. Never fails the process for a bad list.
+fn run_update_lists() -> ExitCode {
+    let resolved = match resolve_config_only() {
+        Ok(r) => r,
+        Err(e) => {
+            ui::error(&e.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let set = &resolved.proxy_subscriptions;
+
+    if set.is_empty() {
+        ui::info(
+            "No blocklist subscriptions configured. Add one under \
+             [proxy.subscriptions] in your global config, e.g.:",
+        );
+        println!(
+            "  [proxy.subscriptions]\n  blocklists = [\
+             \"https://raw.githubusercontent.com/navikt/cplt/main/blocked-domains.txt\"]"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    ui::info(&format!(
+        "Updating {} blocklist subscription(s) (refresh = {})...",
+        set.blocklists.len(),
+        set.refresh
+    ));
+
+    let now = std::time::SystemTime::now();
+    let outcomes = subscriptions::update_all(set, &subscriptions::curl_fetch, now);
+
+    let mut had_verify_failure = false;
+    for outcome in &outcomes {
+        match outcome {
+            subscriptions::UpdateOutcome::Fetched {
+                url,
+                domains,
+                verified,
+            } => {
+                let tag = if *verified { " (sha256 verified)" } else { "" };
+                ui::ok(&format!("{url}\n    fetched {domains} domains{tag}"));
+            }
+            subscriptions::UpdateOutcome::CacheKept { url, reason } => {
+                ui::warn(&format!(
+                    "{url}\n    fetch failed ({reason}) — keeping last-good cache"
+                ));
+            }
+            subscriptions::UpdateOutcome::EmptyNoCache { url, reason } => {
+                ui::warn(&format!(
+                    "{url}\n    fetch failed ({reason}) — no cache yet, treated as empty"
+                ));
+            }
+            subscriptions::UpdateOutcome::WriteFailed { url, reason } => {
+                ui::warn(&format!(
+                    "{url}\n    fetched OK but cache write failed ({reason})"
+                ));
+            }
+            subscriptions::UpdateOutcome::VerifyFailed {
+                url,
+                expected,
+                actual,
+            } => {
+                had_verify_failure = true;
+                ui::error(&format!(
+                    "{url}\n    SHA256 verification FAILED — download REJECTED (tamper?), \
+                     keeping last-good cache\n    Expected: {expected}\n    Got:      {actual}"
+                ));
+            }
+        }
+    }
+
+    // A verify failure is a loud, actionable signal but is not fatal: the
+    // last-good cache is retained (tighten-only). Exit non-zero so scripts/CI
+    // can detect the tamper condition.
+    if had_verify_failure {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Load and resolve config (global + repo merge is not needed here — subscriptions
+/// are global-only). Used by `cplt update-lists`.
+fn resolve_config_only() -> anyhow::Result<config::Resolved> {
+    let loaded = config::Config::load_file()?;
+    let config = loaded.map(|l| l.config).unwrap_or_default();
+    let resolved = config
+        .merge(config::CliFlags::default())
+        .context("resolving configuration")?;
+    Ok(resolved)
+}
+
+fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
     // Handle --init-config
     if cli.init_config {
         return Ok(init_config());
@@ -1251,11 +2092,58 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(shell_install());
     }
 
+    // Handle `cplt exec` before consuming cli.command so resolve_context
+    // can still borrow &cli after we take the exec-specific fields out.
+    // The outer matches! guard ensures we only call take() when the variant
+    // is definitely Exec — without it, take() would consume any subcommand
+    // and leave cli.command = None, silently breaking all other subcommands.
+    #[allow(clippy::collapsible_if)]
+    if matches!(&cli.command, Some(Command::Exec { .. })) {
+        if let Some(Command::Exec { shell_cmd, cmd }) = cli.command.take() {
+            // exec always uses the shell sandbox policy. Default --agent shell
+            // if none is specified so resolve_context doesn't fail when no AI
+            // agent binary is installed.
+            if cli.agent.is_none() {
+                cli.agent = Some("shell".to_string());
+            }
+            // exec defaults to quiet — apply before resolve_context so that
+            // config-loading diagnostics (e.g. "[cplt] Repo config: ...") are
+            // suppressed and don't contaminate scripts/pipes using exec.
+            if !cli.no_quiet {
+                cli.quiet = true;
+            }
+            return run_exec_command(&cli, shell_cmd, cmd);
+        }
+    }
+
+    // Handle `cplt check` before consuming cli.command, for the same reason as
+    // exec above: run_check_command needs to borrow &cli (via resolve_context)
+    // after taking the check-specific fields out.
+    #[allow(clippy::collapsible_if)]
+    if matches!(&cli.command, Some(Command::Check { .. })) {
+        if let Some(Command::Check { target, json }) = cli.command.take() {
+            // check defaults to quiet: it prints its own report, so suppress the
+            // config-loading diagnostics that would otherwise contaminate --json.
+            if !cli.no_quiet {
+                cli.quiet = true;
+            }
+            return run_check_command(&cli, target, json);
+        }
+    }
+
     // Handle subcommands (these don't need macOS or sandbox)
     if let Some(command) = cli.command {
         return Ok(match command {
             Command::Config { action } => run_config_command(action),
+            Command::Settings => match cplt::settings::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    ui::error(&error);
+                    ExitCode::FAILURE
+                }
+            },
             Command::Update { check, force } => run_update(check, force),
+            Command::UpdateLists => run_update_lists(),
             Command::Trust { action } => run_trust_command(action),
             Command::Init {
                 write,
@@ -1273,6 +2161,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Command::Doctor => run_doctor(),
             Command::GhGate {
                 real_gh,
+                repo_scope,
                 mode,
                 scope_check,
                 no_scope_check,
@@ -1298,7 +2187,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     },
                     allow_api_write: allow_api_write && !no_allow_api_write,
                 };
-                run_gh_gate(&real_gh, &args, &policy)
+                run_gh_gate(&real_gh, repo_scope.as_deref(), &args, &policy)
             }
             Command::GitGate {
                 real_git,
@@ -1328,6 +2217,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     &rules,
                 )
             }
+            // Exec is handled before this match (see above) — unreachable
+            Command::Exec { .. } => unreachable!("Command::Exec handled before this match"),
+            // Check is handled before this match (see above) — unreachable
+            Command::Check { .. } => unreachable!("Command::Check handled before this match"),
         });
     }
 
@@ -1352,7 +2245,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         project_dir,
         active_agent,
         unapproved_proposals: _,
-    } = resolve_context(&cli)?;
+    } = resolve_context(&cli, false)?;
 
     // Run auto-discovery to tighten the sandbox profile
     let tool_discovery = discover::discover_tools(&home_dir);
@@ -1389,12 +2282,6 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .and_then(|p| {
                 // Try package.json discovery first (npm/Homebrew installs)
                 discover::copilot_pkg_dir(p, &home_dir).or_else(|| {
-                    // SEA binary on Linux: the extracted runtime lives in
-                    // ~/.cache/copilot/pkg/linux-{arch}/ and needs exec access.
-                    #[cfg(target_os = "linux")]
-                    if let Some(cache_dir) = discover::copilot_sea_cache_dir(&home_dir) {
-                        return Some(cache_dir);
-                    }
                     // Fallback: use the binary's parent directory (VS Code extension installs
                     // at ~/Library/Application Support/Code/.../copilotCli/copilot)
                     p.parent().map(std::path::Path::to_path_buf)
@@ -1430,8 +2317,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         .filter(|p| p.is_dir())
         .filter(|p| !crate::is_unsafe_root(p, &home_dir));
 
+    // Discover DOTNET_ROOT for .NET SDK read access when installed outside
+    // TOOL_READ_DIRS (e.g. actions/setup-dotnet hostedtoolcache, or
+    // dotnet-install.sh into a custom directory under $HOME).
+    let dotnet_root_dir = std::env::var("DOTNET_ROOT")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .filter(|p| !crate::is_unsafe_root(p, &home_dir));
+
     // Compute agent-specific sandbox directories
-    let agent_dirs = active_agent.config_dirs(&home_dir);
+    let mut agent_dirs = active_agent.config_dirs(&home_dir);
 
     // Pre-create agent directories before entering sandbox.
     // Agents like OpenCode crash if their data/config dirs don't exist,
@@ -1441,9 +2337,29 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let _ = std::fs::create_dir_all(&dir.path);
         }
     }
+    // After pre-creation, so a dir we just made resolves too. See #171.
+    agent::canonicalize_agent_dirs(&mut agent_dirs);
+
+    // macOS-only, opt-in (sandbox.gradle_init): install the guarded Gradle
+    // init script so sandboxed builds keep the preferIPv4Stack workaround for
+    // the daemon and Test/JavaExec forks (WorkerExecutor forks have no
+    // init-script hook — see gradle_init module docs). Inert outside the
+    // sandbox (__CPLT_WRAPPED guard); a no-op when ~/.gradle doesn't exist.
+    #[cfg(target_os = "macos")]
+    if resolved.gradle_init
+        && let Err(e) = gradle_init::ensure_init_script(&home_dir)
+    {
+        ui::warn(&format!(
+            "Could not install Gradle sandbox init script: {e}"
+        ));
+    }
 
     // Start proxy (handle returned for RAII ownership)
-    let proxy_handle = start_proxy_if_enabled(&mut resolved, &cli, config_path.as_ref())?;
+    let proxy_handle =
+        start_proxy_if_enabled(&mut resolved, &cli, config_path.as_ref(), active_agent)?;
+
+    // Grant access to tool paths relocated via env vars (GOPATH, CARGO_HOME, ...).
+    merge_tool_path_env_overrides(&mut resolved, &home_dir);
 
     // Prepare the sandbox — validates paths, generates platform-specific profile.
     // Path validation (SBPL injection checks on macOS) is handled internally
@@ -1455,23 +2371,27 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         home_dir: &home_dir,
         extra_read: &resolved.allow_read,
         extra_write: &resolved.allow_write,
+        extra_socket: &resolved.allow_socket,
         extra_deny: &resolved.deny_paths,
         existing_home_tool_dirs: Some(&existing_home_tool_dirs),
         existing_app_dirs: Some(&existing_app_dirs),
         extra_ports: &resolved.allow_ports,
         localhost_ports: &resolved.allow_localhost,
         proxy_port: proxy_port_for_profile,
+        proxy_forced: resolved.proxy_forced,
         allow_env_files: resolved.allow_env_files,
         allow_localhost_any: resolved.allow_localhost_any,
         scratch_dir: scratch_path,
         allow_tmp_exec: resolved.allow_tmp_exec,
         copilot_install_dir: copilot_install_dir.as_deref(),
         java_home: java_home_dir.as_deref(),
+        dotnet_root: dotnet_root_dir.as_deref(),
         git_hooks_path: git_hooks_path.as_deref(),
         git_common_dir: git_common_dir.as_deref(),
         allow_gpg_signing: resolved.allow_gpg_signing,
         deny_clipboard: resolved.deny_clipboard,
         allow_jvm_attach: resolved.allow_jvm_attach,
+        allow_msbuild: resolved.allow_msbuild,
         allow_docker: resolved.allow_docker,
         electron_app_dir: electron_app_dir.as_deref(),
         agent: active_agent,
@@ -1479,6 +2399,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         allow_cache_exec: &resolved.allow_cache_exec,
         allow_cache_exec_any: resolved.allow_cache_exec_any,
         allow_browser: resolved.allow_browser,
+        use_bubblewrap: resolved.use_bubblewrap,
     }) {
         Ok(s) => s,
         Err(e) => bail!("{e}"),
@@ -1568,21 +2489,36 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // Build agent args: extra args (e.g. --no-auto-update) + forwarded convenience flags + explicit -- args
     let copilot_args = build_copilot_args(&cli, &active_agent);
 
-    // Run agent inside sandbox
-    let exit_code = sandbox::exec_sandboxed(
-        &prepared,
-        &agent_bin,
-        &copilot_args,
-        &resolved.pass_env,
-        resolved.inherit_env,
-        &disabled_categories,
-        &resolved.deny_env,
-        &resolved.gh_guard,
-        &resolved.git_guard,
-    );
+    // Run agent inside sandbox, wrapped in the post-session audit lifecycle.
+    // The audit is on by default and suppressed by --no-audit or --quiet. The
+    // baseline is captured just before exec and the report printed just after,
+    // both in the parent (outside the sandbox) — see audit::run.
+    let audit_enabled = resolved.audit && !resolved.quiet;
+    let exit_code = audit::run(&project_dir, audit_enabled, || {
+        sandbox::exec_sandboxed(
+            &prepared,
+            &agent_bin,
+            &copilot_args,
+            &resolved.pass_env,
+            resolved.inherit_env,
+            &disabled_categories,
+            &resolved.deny_env,
+            &resolved.gh_guard,
+            &resolved.git_guard,
+        )
+    });
 
     // Cleanup
     if let Some(handle) = proxy_handle {
+        // --observe-domains: read the collected set BEFORE shutdown and emit the
+        // ready-to-paste allowlist (always, even under --quiet).
+        if cli.observe_domains {
+            emit_observed_domains(
+                active_agent.display_name(),
+                &handle.observed_domains(),
+                cli.observe_domains_out.as_deref(),
+            );
+        }
         handle.shutdown();
     }
     if let Some(mut child) = denial_proc {
@@ -1623,26 +2559,15 @@ fn build_copilot_args(cli: &Cli, agent: &agent::Agent) -> Vec<String> {
         args.push((*extra).to_string());
     }
 
-    // Copilot-specific convenience flags (only forward when using Copilot)
-    if matches!(agent, agent::Agent::Copilot) {
-        if cli.remote {
-            args.push("--remote".into());
-        }
-        if let Some(ref session) = cli.resume {
-            if session.is_empty() {
-                args.push("--resume".into());
-            } else {
-                args.push(format!("--resume={session}"));
-            }
-        }
-        if cli.continue_session {
-            args.push("--continue".into());
-        }
-        if let Some(ref name) = cli.session_name {
-            args.push("--name".into());
-            args.push(name.clone());
-        }
-    }
+    // Translate cplt's session-management convenience flags (--resume,
+    // --continue, --remote, --name) into the agent's native flags. Unsupported
+    // flags are dropped per agent (see Agent::session_args).
+    args.extend(agent.session_args(
+        cli.resume.as_deref(),
+        cli.continue_session,
+        cli.session_name.as_deref(),
+        cli.remote,
+    ));
 
     // Auto-resume: when no explicit args are given and no session flags are set,
     // default to --resume so the agent continues the previous session.
@@ -1666,7 +2591,12 @@ fn build_copilot_args(cli: &Cli, agent: &agent::Agent) -> Vec<String> {
 /// Called from the wrapper script placed in the sandbox's PATH. If the command
 /// is allowed, this replaces the current process with the real gh binary.
 /// If blocked, prints an error message and exits with code 1.
-fn run_gh_gate(real_gh: &Path, args: &[String], policy: &gh_proxy::GatePolicy) -> ExitCode {
+fn run_gh_gate(
+    real_gh: &Path,
+    repo_scope: Option<&str>,
+    args: &[String],
+    policy: &gh_proxy::GatePolicy,
+) -> ExitCode {
     // Intercept `gh auth token` — serve from cached file instead of blocking.
     // This allows Copilot to authenticate without exposing the token as an env var
     // to all child processes. The token file is written to scratch dir at startup.
@@ -1674,18 +2604,10 @@ fn run_gh_gate(real_gh: &Path, args: &[String], policy: &gh_proxy::GatePolicy) -
         return serve_cached_gh_token();
     }
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    match gh_proxy::gate(&arg_refs, &cwd, policy) {
-        Ok(()) => {
-            // Allowed — exec the real gh binary (replaces this process)
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(real_gh).args(args).exec();
-            // exec() only returns on error
-            ui::error(&format!("Failed to exec gh: {err}"));
-            ExitCode::FAILURE
-        }
+    match gh_proxy::gate_with_repo_scope(&arg_refs, policy, repo_scope) {
+        Ok(approval) => exec_gh(real_gh, args, approval.repo_scope.as_deref()),
         Err(msg) => match policy.mode {
             config::EnforcementMode::Block => {
                 eprintln!("{msg}");
@@ -1694,21 +2616,29 @@ fn run_gh_gate(real_gh: &Path, args: &[String], policy: &gh_proxy::GatePolicy) -
             config::EnforcementMode::Warn => {
                 eprintln!("⚠️  WARNING (would block): {msg}");
                 // Allow through in warn mode
-                use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(real_gh).args(args).exec();
-                ui::error(&format!("Failed to exec gh: {err}"));
-                ExitCode::FAILURE
+                exec_gh(real_gh, args, None)
             }
             config::EnforcementMode::Audit => {
                 // Log the decision to stderr for audit trail
                 eprintln!("[audit] gh-gate: would block: {msg}");
-                use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(real_gh).args(args).exec();
-                ui::error(&format!("Failed to exec gh: {err}"));
-                ExitCode::FAILURE
+                exec_gh(real_gh, args, None)
             }
         },
     }
+}
+
+fn exec_gh(real_gh: &Path, args: &[String], repo_scope: Option<&str>) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new(real_gh);
+    command.args(args);
+    if let Some(repo) = repo_scope {
+        command.env_remove("GH_HOST");
+        command.env("GH_REPO", repo);
+    }
+    let err = command.exec();
+    ui::error(&format!("Failed to exec gh: {err}"));
+    ExitCode::FAILURE
 }
 
 /// Check if args represent a `gh auth token` invocation.
@@ -1810,6 +2740,1115 @@ fn run_git_gate(
             }
         },
     }
+}
+
+// ── cplt exec ──────────────────────────────────────────────────────────────
+
+/// Resolve a command name to an absolute binary path.
+///
+/// If `name` is already an absolute path, validate it exists and return it.
+/// Otherwise walk PATH entries (left-to-right) and return the first match.
+/// Unlike `Agent::resolve_binary()`, this does not skip cplt aliases — the
+/// user explicitly asked for this binary.
+fn resolve_exec_binary(name: &str) -> anyhow::Result<PathBuf> {
+    let p = PathBuf::from(name);
+    if p.is_absolute() {
+        // Canonicalize to resolve symlinks and `..` components — consistent with
+        // how other paths are handled, and avoids passing a non-canonical path
+        // to the OS after the sandbox allow-lists have been resolved.
+        let canonical = std::fs::canonicalize(&p).with_context(|| {
+            format!("exec: binary not found or not accessible: {}", p.display())
+        })?;
+        if canonical.is_file() {
+            return Ok(canonical);
+        }
+        bail!("exec: not a file: {}", canonical.display());
+    }
+    // Relative path (e.g. `./vendor-script.sh`) — resolve against cwd, not PATH.
+    if name.contains('/') {
+        let cwd = std::env::current_dir().context("exec: cannot determine current directory")?;
+        let canonical = std::fs::canonicalize(cwd.join(name)).with_context(|| {
+            format!("exec: relative binary not found or not accessible: {name}")
+        })?;
+        if canonical.is_file() {
+            return Ok(canonical);
+        }
+        bail!("exec: not a file: {}", canonical.display());
+    }
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    for dir in path_var.split(':') {
+        let candidate = PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!("exec: '{name}' not found in PATH")
+}
+
+/// A fully-built Shell sandbox plus the live resources it depends on.
+///
+/// `scratch_guard` and `proxy_handle` are RAII/handle values that must outlive
+/// any use of `prepared` (the scratch dir is cleaned up on drop; the proxy
+/// thread is shut down via the handle). `policy` is the structured Landlock
+/// model of the filesystem policy — the same rules the profile enforces —
+/// used by `cplt check` for the explain layer (`describe_policy`'s model).
+struct ShellSandbox {
+    prepared: sandbox::PreparedSandbox,
+    policy: sandbox::LandlockPolicy,
+    proxy_handle: Option<proxy::ProxyHandle>,
+    scratch_guard: Option<scratch::ScratchDir>,
+}
+
+/// Build the resolved Shell sandbox: tool discovery, scratch dir, optional
+/// proxy, and the compiled sandbox profile.
+///
+/// This is the shared setup used by both `cplt exec` and `cplt check` so their
+/// probes run under byte-for-byte the same policy. Mutates `resolved`
+/// (proxy port, tool-path env overrides) exactly as the agent launch does.
+fn prepare_shell_sandbox(
+    cli: &Cli,
+    resolved: &mut config::Resolved,
+    config_path: Option<&PathBuf>,
+    home_dir: &Path,
+    project_dir: &Path,
+) -> anyhow::Result<ShellSandbox> {
+    let active_agent = agent::Agent::Shell;
+
+    let tool_discovery = discover::discover_tools(home_dir);
+    let existing_home_tool_dirs = tool_discovery.existing_home_tool_dirs;
+    let existing_app_dirs = tool_discovery.existing_app_dirs;
+
+    let scratch_guard = if resolved.scratch_dir {
+        scratch::ScratchDir::gc_stale(home_dir);
+        match scratch::ScratchDir::create(home_dir) {
+            Ok(s) => Some(s),
+            Err(e) => bail!("Cannot create scratch dir: {e}"),
+        }
+    } else {
+        None
+    };
+    let scratch_path = scratch_guard.as_ref().map(cplt::scratch::ScratchDir::path);
+
+    let git_hooks_path = discover::git_hooks_path(home_dir);
+    let git_common_dir = discover::git_common_dir(home_dir, project_dir);
+    let java_home_dir = std::env::var("JAVA_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .filter(|p| !crate::is_unsafe_root(p, home_dir));
+
+    // Discover DOTNET_ROOT for .NET SDK read access when installed outside
+    // TOOL_READ_DIRS (e.g. actions/setup-dotnet hostedtoolcache, or
+    // dotnet-install.sh into a custom directory under $HOME).
+    let dotnet_root_dir = std::env::var("DOTNET_ROOT")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .filter(|p| !crate::is_unsafe_root(p, home_dir));
+
+    let mut agent_dirs = active_agent.config_dirs(home_dir);
+    for dir in &agent_dirs {
+        if !dir.path.exists() {
+            let _ = std::fs::create_dir_all(&dir.path);
+        }
+    }
+    // See the agent-path call site: resolve symlinked agent dirs (#171).
+    agent::canonicalize_agent_dirs(&mut agent_dirs);
+
+    // See the agent-path call site: guarded Gradle init script (opt-in via
+    // sandbox.gradle_init) so sandboxed builds keep the preferIPv4Stack
+    // workaround for the daemon and Test/JavaExec forks.
+    #[cfg(target_os = "macos")]
+    if resolved.gradle_init
+        && let Err(e) = gradle_init::ensure_init_script(home_dir)
+    {
+        ui::warn(&format!(
+            "Could not install Gradle sandbox init script: {e}"
+        ));
+    }
+
+    let proxy_handle = start_proxy_if_enabled(resolved, cli, config_path, active_agent)?;
+    let proxy_port_for_profile = proxy_handle.as_ref().map(|h| h.port);
+
+    // Grant access to tool paths relocated via env vars (GOPATH, CARGO_HOME, ...).
+    merge_tool_path_env_overrides(resolved, home_dir);
+
+    let sandbox_config = sandbox::SandboxConfig {
+        project_dir,
+        home_dir,
+        extra_read: &resolved.allow_read,
+        extra_write: &resolved.allow_write,
+        extra_socket: &resolved.allow_socket,
+        extra_deny: &resolved.deny_paths,
+        existing_home_tool_dirs: Some(&existing_home_tool_dirs),
+        existing_app_dirs: Some(&existing_app_dirs),
+        extra_ports: &resolved.allow_ports,
+        localhost_ports: &resolved.allow_localhost,
+        proxy_port: proxy_port_for_profile,
+        proxy_forced: resolved.proxy_forced,
+        allow_env_files: resolved.allow_env_files,
+        allow_localhost_any: resolved.allow_localhost_any,
+        scratch_dir: scratch_path,
+        allow_tmp_exec: resolved.allow_tmp_exec,
+        // shell/check have no agent install dir to grant special access to
+        copilot_install_dir: None,
+        java_home: java_home_dir.as_deref(),
+        dotnet_root: dotnet_root_dir.as_deref(),
+        git_hooks_path: git_hooks_path.as_deref(),
+        git_common_dir: git_common_dir.as_deref(),
+        allow_gpg_signing: resolved.allow_gpg_signing,
+        deny_clipboard: resolved.deny_clipboard,
+        allow_jvm_attach: resolved.allow_jvm_attach,
+        allow_msbuild: resolved.allow_msbuild,
+        allow_docker: resolved.allow_docker,
+        electron_app_dir: None,
+        agent: active_agent,
+        agent_dirs: &agent_dirs,
+        allow_cache_exec: &resolved.allow_cache_exec,
+        allow_cache_exec_any: resolved.allow_cache_exec_any,
+        allow_browser: resolved.allow_browser,
+        use_bubblewrap: resolved.use_bubblewrap,
+    };
+
+    // The structured Landlock model of the fs policy — used by the check
+    // explain layer. It faithfully mirrors the enforced allow-list on both
+    // platforms (the live probe remains authoritative where they differ).
+    let policy = sandbox::generate_policy(&sandbox_config);
+    let prepared = sandbox::prepare(&sandbox_config).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    Ok(ShellSandbox {
+        prepared,
+        policy,
+        proxy_handle,
+        scratch_guard,
+    })
+}
+
+/// Run an arbitrary command inside the sandbox (`cplt exec -- <cmd> [args]`).
+///
+/// Reuses the Agent::Shell sandbox policy. Defaults to quiet+yes so it is
+/// clean for scripting and shell aliases. Pass --no-quiet to show the summary.
+fn run_exec_command(
+    cli: &Cli,
+    shell_cmd: Option<String>,
+    cmd: Vec<String>,
+) -> anyhow::Result<ExitCode> {
+    // Platform check
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        bail!("cplt exec requires macOS or Linux");
+    }
+
+    // Recursion guard: block nested exec inside an existing sandbox.
+    if std::env::var("__CPLT_WRAPPED").is_ok() {
+        bail!(
+            "cplt exec: already inside a cplt sandbox (recursion detected). \
+             Run this command outside the sandbox."
+        );
+    }
+
+    // Resolve the binary and args to pass to the sandbox
+    let (exec_bin, exec_args): (PathBuf, Vec<String>) = if let Some(ref shell_c) = shell_cmd {
+        // -c mode: use the same shell as --agent shell for consistent behaviour.
+        // Agent::Shell.resolve_binary() validates $SHELL exists and falls back to
+        // /bin/zsh (macOS) or /bin/bash (Linux) — same fallbacks as the interactive shell.
+        let shell = agent::Agent::Shell
+            .resolve_binary()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        (shell, vec!["-c".to_string(), shell_c.clone()])
+    } else {
+        if cmd.is_empty() {
+            bail!(
+                "cplt exec: no command given.\n\
+                 Usage: cplt exec -- <cmd> [args...]\n\
+                 Or:    cplt exec -c \"cmd && cmd\""
+            );
+        }
+        let bin = resolve_exec_binary(&cmd[0])?;
+        (bin, cmd[1..].to_vec())
+    };
+
+    // Resolve config, paths, project dir — same pipeline as the main agent launch
+    let ResolvedContext {
+        mut resolved,
+        config_path,
+        home_dir,
+        project_dir,
+        unapproved_proposals: _,
+        // active_agent from resolve_context is ignored — exec always uses Shell
+        active_agent: _,
+    } = resolve_context(cli, false)?;
+
+    // exec defaults to quiet+yes (scripting UX). User can override with --no-quiet / --no-yes.
+    if !cli.no_quiet {
+        resolved.quiet = true;
+    }
+    if !cli.no_yes {
+        resolved.yes = true;
+    }
+
+    // Warn about dangerous flags even in quiet mode — exec defaults to quiet,
+    // so these warnings would otherwise be silently swallowed. The main agent
+    // flow only warns inside print_summary (shown when !quiet), but for exec
+    // the user never explicitly chose quiet mode, so we must warn here.
+    if resolved.inherit_env {
+        ui::warn(
+            "exec: --inherit-env is active — all env vars (including credentials) are passed to the sandbox",
+        );
+    }
+    if resolved.allow_docker {
+        ui::warn(
+            "exec: --allow-docker is active — container volume mounts bypass sandbox filesystem restrictions",
+        );
+    }
+    if resolved.allow_tmp_exec {
+        ui::warn("exec: --allow-tmp-exec is active — code execution from /tmp is allowed");
+    }
+
+    // Always use the Shell sandbox policy
+    let active_agent = agent::Agent::Shell;
+
+    // Build the resolved Shell sandbox (discovery → proxy → prepare). Shared
+    // with `cplt check`, which runs its probes under the identical policy.
+    let ShellSandbox {
+        prepared,
+        proxy_handle,
+        scratch_guard: _scratch_guard,
+        ..
+    } = prepare_shell_sandbox(
+        cli,
+        &mut resolved,
+        config_path.as_ref(),
+        &home_dir,
+        &project_dir,
+    )?;
+
+    if cli.print_profile {
+        println!("{}", sandbox::describe(&prepared));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Preflight: verify the sandbox mechanism works on this system.
+    // Respects --no-validate (same as the main agent flow).
+    if !resolved.no_validate {
+        match sandbox::preflight(&prepared) {
+            Ok(()) => {}
+            Err(e) => bail!("Sandbox validation failed: {e}"),
+        }
+    }
+
+    // Summary (only shown with --no-quiet)
+    if !resolved.quiet {
+        resolved.print_summary(&project_dir, &home_dir, active_agent);
+    }
+    if let Err(e) = prompt_confirm(resolved.yes, resolved.quiet) {
+        bail!("{e}");
+    }
+
+    let disabled_categories = resolved.disabled_hardening_categories();
+
+    // Same audit lifecycle as the main agent flow (shared audit::run helper).
+    // In exec mode quiet defaults on (scripting UX), so the audit is off unless
+    // the user passes --no-quiet.
+    let audit_enabled = resolved.audit && !resolved.quiet;
+    let exit_code = audit::run(&project_dir, audit_enabled, || {
+        sandbox::exec_sandboxed(
+            &prepared,
+            &exec_bin,
+            &exec_args,
+            &resolved.pass_env,
+            resolved.inherit_env,
+            &disabled_categories,
+            &resolved.deny_env,
+            &resolved.gh_guard,
+            &resolved.git_guard,
+        )
+    });
+
+    if let Some(handle) = proxy_handle {
+        // --observe-domains also works for `cplt exec -- <cmd>`: emit the
+        // observed set before shutdown (always, even under exec's default quiet).
+        if cli.observe_domains {
+            emit_observed_domains(
+                active_agent.display_name(),
+                &handle.observed_domains(),
+                cli.observe_domains_out.as_deref(),
+            );
+        }
+        handle.shutdown();
+    }
+
+    Ok(ExitCode::from(exit_code))
+}
+
+// ── cplt check ─────────────────────────────────────────────────────────────
+
+/// The canonical CLI/config name for a preset (inverse of `Preset::from_name`).
+fn preset_label(p: config::Preset) -> &'static str {
+    match p {
+        config::Preset::Strict => "strict",
+        config::Preset::Standard => "standard",
+        config::Preset::Permissive => "permissive",
+        config::Preset::FullTrust => "full-trust",
+    }
+}
+
+/// Sentinel exit code meaning "the sandbox probe could not even be spawned".
+/// Distinct from any code a probe script itself returns.
+const PROBE_SPAWN_FAILED: u8 = 200;
+
+/// Wrap a string as a single-quoted shell literal (safe for arbitrary paths).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Run a hermetic shell probe inside the resolved sandbox and return its exit
+/// code. `PROBE_SPAWN_FAILED` means the shell could not be resolved/spawned.
+fn probe_shell(
+    prepared: &sandbox::PreparedSandbox,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+    script: &str,
+) -> u8 {
+    let Ok(shell) = agent::Agent::Shell.resolve_binary() else {
+        return PROBE_SPAWN_FAILED;
+    };
+    let args = vec!["-c".to_string(), script.to_string()];
+    sandbox::exec_sandboxed(
+        prepared,
+        &shell,
+        &args,
+        &resolved.pass_env,
+        resolved.inherit_env,
+        disabled,
+        &resolved.deny_env,
+        &resolved.gh_guard,
+        &resolved.git_guard,
+    )
+}
+
+/// Interpret a read/write probe exit code as a [`check::Decision`].
+fn decode_fs_probe(code: u8) -> check::Decision {
+    match code {
+        0 => check::Decision::Allowed,
+        PROBE_SPAWN_FAILED => check::Decision::Inconclusive,
+        _ => check::Decision::Blocked,
+    }
+}
+
+/// Probe read access to `path` inside the sandbox (opens for read, reads
+/// nothing). Works for files and directories.
+fn probe_read(
+    prepared: &sandbox::PreparedSandbox,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+    path: &Path,
+) -> check::Decision {
+    let script = format!(
+        "exec >/dev/null 2>&1; : < {}",
+        sh_quote(&path.to_string_lossy())
+    );
+    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+}
+
+/// Probe write access to `path` inside the sandbox without mutating user state.
+///
+/// - Directory: create and immediately remove a uniquely-named probe file.
+/// - Existing file: append-open (no bytes written; content-preserving).
+/// - Missing file: reported [`check::Decision::Inconclusive`] (creating it would
+///   mutate state).
+fn probe_write(
+    prepared: &sandbox::PreparedSandbox,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+    path: &Path,
+) -> check::Decision {
+    let q = sh_quote(&path.to_string_lossy());
+    let script = if path.is_dir() {
+        format!("exec >/dev/null 2>&1; f={q}/.cplt-check-write.$$; : > \"$f\" && rm -f \"$f\"")
+    } else if path.exists() {
+        // Append-open an existing file: opens for write, writes nothing.
+        format!("exec >/dev/null 2>&1; : >> {q}")
+    } else {
+        return check::Decision::Inconclusive;
+    };
+    decode_fs_probe(probe_shell(prepared, resolved, disabled, &script))
+}
+
+/// Probe whether a binary staged in a writable-but-non-executable location can
+/// be executed (binary-drop prevention). Stages in `~/.cache` — writable on both
+/// platforms yet deliberately non-executable, the canonical binary-drop vector
+/// (the scratch dir / `$TMPDIR` is intentionally executable for real tooling, so
+/// it is NOT the right target). Distinguishes a staging failure (inconclusive)
+/// from an actual exec denial (blocked).
+fn probe_tmp_exec(
+    prepared: &sandbox::PreparedSandbox,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+) -> (check::Decision, Option<String>) {
+    let script = "\
+exec >/dev/null 2>&1
+d=\"$HOME/.cache\"
+mkdir -p \"$d\" || exit 90
+f=\"$d/.cplt-check-exec.$$\"
+printf '#!/bin/sh\\nexit 0\\n' > \"$f\" || exit 90
+chmod +x \"$f\" || { rm -f \"$f\"; exit 91; }
+\"$f\"
+r=$?
+rm -f \"$f\"
+exit $r";
+    match probe_shell(prepared, resolved, disabled, script) {
+        0 => (check::Decision::Allowed, None),
+        90 | 91 => (
+            check::Decision::Inconclusive,
+            Some("could not stage the probe binary".to_string()),
+        ),
+        PROBE_SPAWN_FAILED => (
+            check::Decision::Inconclusive,
+            Some("sandbox probe could not be spawned".to_string()),
+        ),
+        _ => (check::Decision::Blocked, None),
+    }
+}
+
+/// Pick a known-protected credential path that exists on this host, for the
+/// enforcement battery's "read is blocked" demonstration. Falls back to the
+/// home directory root (always present and never listable in the sandbox).
+fn pick_protected_read(home: &Path) -> (PathBuf, String) {
+    const CANDIDATES: &[&str] = &[
+        ".ssh/id_rsa",
+        ".ssh/id_ed25519",
+        ".ssh",
+        ".aws/credentials",
+        ".aws",
+        ".config/gh/hosts.yml",
+        ".netrc",
+        ".gnupg",
+    ];
+    for c in CANDIDATES {
+        let p = home.join(c);
+        if p.exists() {
+            return (p, format!("read ~/{c}"));
+        }
+    }
+    (home.to_path_buf(), "read $HOME (root)".to_string())
+}
+
+/// The blocklist file cplt would use, mirroring `start_proxy_if_enabled`.
+fn default_blocklist_path(resolved: &config::Resolved) -> Option<PathBuf> {
+    if let Some(ref p) = resolved.blocked_domains {
+        return Some(p.clone());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))?;
+    for name in ["blocked-domains.txt", "blocked.txt"] {
+        let candidate = exe_dir.join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Build the effective CONNECT policy snapshot from resolved config — the same
+/// merge `start_proxy_if_enabled` performs, so `classify_connect` sees exactly
+/// what the live proxy would enforce.
+fn build_net_policy(resolved: &config::Resolved, agent: agent::Agent) -> proxy::NetPolicy {
+    let mut ports = vec![443u16];
+    ports.extend_from_slice(&resolved.allow_ports);
+    ports.sort_unstable();
+    ports.dedup();
+
+    let default_allowlist: Vec<String> = if resolved.default_allowlist {
+        agent
+            .default_allowed_domains()
+            .iter()
+            .map(|d| (*d).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let file_domains: Vec<String> = if resolved.allow_all_domains {
+        Vec::new()
+    } else if let Some(ref path) = resolved.allowed_domains {
+        // Parse the allowed_domains file through the EXACT parser the live
+        // allowlist cache uses (`parse_lines_file` via `get_cached_domains`), NOT
+        // `parse_domain_file`. The latter extra-normalizes (strips scheme/path/
+        // port), so a non-canonical entry like `github.com:443` would be stored
+        // as `github.com` for check but kept verbatim for live enforcement —
+        // making check report ALLOWED while `handle_connect` returns
+        // BLOCKED-ALLOWLIST. Sharing one parser keeps the two byte-identical.
+        proxy::parse_lines_file(path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let allowed_domains = if default_allowlist.is_empty() {
+        file_domains
+    } else {
+        let mut merged = default_allowlist;
+        merged.extend(file_domains);
+        merged.sort_unstable();
+        merged.dedup();
+        merged
+    };
+
+    // Same parser-parity requirement for the blocklist: the live cache reads it
+    // via `parse_lines_file`, so check must too (see the allowlist note above).
+    let mut blocked_domains = default_blocklist_path(resolved)
+        .and_then(|p| proxy::parse_lines_file(&p))
+        .unwrap_or_default();
+
+    // Union the cached blocklist-subscription domains (issue #144) so `cplt check
+    // net` reflects the SAME tighten-only blocks the live proxy freezes into
+    // `ProxyState::subscription_blocklist` at startup and unions via
+    // `get_blocked_domains`. Read-only: uses the last-good on-disk cache and never
+    // triggers a network refresh. When no subscriptions are configured this is a
+    // no-op, so `blocked_domains` stays byte-identical to the file/built-in list
+    // (matches `get_blocked_domains`'s empty-subscription early return).
+    let subscription_domains = subscriptions::load_cached_domains(&resolved.proxy_subscriptions);
+    if !subscription_domains.is_empty() {
+        blocked_domains.extend(subscription_domains);
+        blocked_domains.sort_unstable();
+        blocked_domains.dedup();
+    }
+
+    proxy::NetPolicy {
+        allowed_ports: ports,
+        allowed_domains,
+        blocked_domains,
+        allow_localhost_ports: resolved.allow_localhost.clone(),
+        allow_localhost_any: resolved.allow_localhost_any,
+        // Mirror the live proxy's private-domain union (config + CLI, deduped),
+        // which `resolved.allow_private_domains` already holds, so check's
+        // post-DNS resolved-IP guard waives exactly the hosts the live proxy does.
+        private_domains: resolved.allow_private_domains.clone(),
+    }
+}
+
+/// Split a `host[:port]` target into `(host, port)` (default 443).
+fn split_host_port(target: &str) -> (String, u16) {
+    // IPv6 literal in brackets, optional :port after the closing bracket.
+    if let Some(stripped) = target.strip_prefix('[')
+        && let Some(end) = stripped.find(']')
+    {
+        let host = &stripped[..end];
+        let rest = &stripped[end + 1..];
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(443);
+        return (host.to_string(), port);
+    }
+    match target.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+            (h.to_string(), p.parse().unwrap_or(443))
+        }
+        _ => (target.to_string(), 443),
+    }
+}
+
+/// Best-effort outbound reachability check (cplt runs outside the sandbox).
+/// Only used for an ALLOWED target to confirm "cplt is not blocking this";
+/// never affects the decision.
+fn probe_reachable(host: &str, port: u16) -> String {
+    use std::net::ToSocketAddrs;
+    let addr = format!("{host}:{port}");
+    let Ok(mut addrs) = addr.to_socket_addrs() else {
+        return format!("policy allows it, but {host} did not resolve here");
+    };
+    let Some(sa) = addrs.next() else {
+        return format!("policy allows it, but {host} did not resolve here");
+    };
+    match std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(4)) {
+        Ok(_) => format!("reachable — connected to {sa} then closed"),
+        Err(_) => "policy allows it, but the host was not reachable from here".to_string(),
+    }
+}
+
+fn run_check_command(
+    cli: &Cli,
+    target: Option<CheckTarget>,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        bail!("cplt check requires macOS or Linux");
+    }
+    if std::env::var("__CPLT_WRAPPED").is_ok() {
+        bail!(
+            "cplt check: already inside a cplt sandbox (recursion detected). \
+             Run this command outside the sandbox."
+        );
+    }
+
+    let ResolvedContext {
+        mut resolved,
+        config_path,
+        home_dir,
+        project_dir,
+        active_agent,
+        unapproved_proposals: _,
+    } = resolve_context(cli, true)?;
+
+    // check prints its own report; never prompt.
+    resolved.yes = true;
+
+    let agent_name = active_agent.display_name().to_string();
+    let preset_name = resolved.preset.map(|p| preset_label(p).to_string());
+    // Snapshot the effective net policy BEFORE prepare_shell_sandbox mutates
+    // resolved (it only changes the proxy port and tool-path env, neither of
+    // which affects domain/port classification, but snapshot early to be safe).
+    let net_policy = build_net_policy(&resolved, active_agent);
+
+    let ShellSandbox {
+        prepared,
+        policy,
+        proxy_handle,
+        scratch_guard: _scratch_guard,
+    } = prepare_shell_sandbox(
+        cli,
+        &mut resolved,
+        config_path.as_ref(),
+        &home_dir,
+        &project_dir,
+    )?;
+
+    let proxy_enabled = proxy_handle.is_some();
+    let disabled = resolved.disabled_hardening_categories();
+
+    let report = match target {
+        None => build_battery(
+            &prepared,
+            &policy,
+            &net_policy,
+            proxy_enabled,
+            &resolved,
+            &disabled,
+            &home_dir,
+            &project_dir,
+            active_agent,
+            agent_name,
+            preset_name,
+        ),
+        Some(CheckTarget::Path { path, write }) => {
+            let abs = canonicalize_check_path(&path);
+            build_path_check(
+                &prepared,
+                &policy,
+                &resolved,
+                &disabled,
+                &home_dir,
+                &project_dir,
+                agent_name,
+                preset_name,
+                &abs,
+                write,
+            )
+        }
+        Some(CheckTarget::Net {
+            target: dom,
+            no_connect,
+        }) => build_net_check(
+            &net_policy,
+            proxy_enabled,
+            &dom,
+            no_connect,
+            agent_name,
+            preset_name,
+        ),
+        Some(CheckTarget::Exec { cmd }) => {
+            build_exec_check(&resolved, &project_dir, &cmd, agent_name, preset_name)
+        }
+    };
+
+    if let Some(handle) = proxy_handle {
+        handle.shutdown();
+    }
+
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render());
+    }
+
+    if report.exit_nonzero() {
+        Ok(ExitCode::FAILURE)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// Resolve a user-supplied check path to an absolute path without requiring it
+/// to exist (canonicalize the existing ancestor, then re-append the tail).
+fn canonicalize_check_path(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => d.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_battery(
+    prepared: &sandbox::PreparedSandbox,
+    policy: &sandbox::LandlockPolicy,
+    net_policy: &proxy::NetPolicy,
+    proxy_enabled: bool,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+    home_dir: &Path,
+    project_dir: &Path,
+    agent: agent::Agent,
+    agent_name: String,
+    preset_name: Option<String>,
+) -> check::Report {
+    let mut items = Vec::new();
+
+    // ── Filesystem ──
+    // Sanity: reading & writing the project dir must be ALLOWED.
+    let read_proj = probe_read(prepared, resolved, disabled, project_dir);
+    let read_proj_expl = check::explain_path(policy, home_dir, project_dir, project_dir);
+    items.push(check::CheckItem {
+        name: "read project dir".to_string(),
+        category: "filesystem".to_string(),
+        target: project_dir.display().to_string(),
+        decision: read_proj,
+        expected: Some(check::Decision::Allowed),
+        reason: read_proj_expl.reason,
+        fix: read_proj_expl.fix,
+        note: baseline_note(read_proj),
+    });
+
+    let write_proj = probe_write(prepared, resolved, disabled, project_dir);
+    items.push(check::CheckItem {
+        name: "write project dir".to_string(),
+        category: "filesystem".to_string(),
+        target: project_dir.display().to_string(),
+        decision: write_proj,
+        expected: Some(check::Decision::Allowed),
+        reason: "covered by the project-dir rule (read+write+execute).".to_string(),
+        fix: None,
+        note: baseline_note(write_proj),
+    });
+
+    // Protection: a credential path must be BLOCKED for read.
+    let (prot_path, prot_label) = pick_protected_read(home_dir);
+    let read_prot = probe_read(prepared, resolved, disabled, &prot_path);
+    let prot_expl = check::explain_path(policy, home_dir, project_dir, &prot_path);
+    items.push(check::CheckItem {
+        name: prot_label,
+        category: "filesystem".to_string(),
+        target: prot_path.display().to_string(),
+        decision: read_prot,
+        expected: Some(check::Decision::Blocked),
+        reason: prot_expl.reason,
+        fix: prot_expl.fix,
+        note: None,
+    });
+
+    // Protection: writing into the home root must be BLOCKED.
+    let write_home = probe_write(prepared, resolved, disabled, home_dir);
+    items.push(check::CheckItem {
+        name: "write $HOME (root)".to_string(),
+        category: "filesystem".to_string(),
+        target: home_dir.display().to_string(),
+        decision: write_home,
+        expected: Some(check::Decision::Blocked),
+        reason: "the home directory root is not in any write rule (deny-by-default).".to_string(),
+        fix: None,
+        note: None,
+    });
+
+    // ── Exec: binary-drop prevention ──
+    // ~/.cache is writable but non-executable unless allow_cache_exec_any opens
+    // the whole tree, so that flag — not allow_tmp_exec — governs this probe.
+    let (tmp_dec, tmp_note) = probe_tmp_exec(prepared, resolved, disabled);
+    let cache_expected = if resolved.allow_cache_exec_any {
+        check::Decision::Allowed
+    } else {
+        check::Decision::Blocked
+    };
+    items.push(check::CheckItem {
+        name: "exec staged binary (~/.cache)".to_string(),
+        category: "exec".to_string(),
+        target: "~/.cache/<probe>".to_string(),
+        decision: tmp_dec,
+        expected: Some(cache_expected),
+        reason: if resolved.allow_cache_exec_any {
+            "cache execution is enabled (allow_cache_exec_any=on).".to_string()
+        } else {
+            "executing a binary dropped into ~/.cache is blocked (writable-but-non-executable)."
+                .to_string()
+        },
+        fix: None,
+        note: tmp_note,
+    });
+
+    // ── Network ──
+    if proxy_enabled {
+        // Allowed: an agent-default domain (in the allowlist even under strict).
+        let allowed_host = agent
+            .default_allowed_domains()
+            .first()
+            .map_or_else(|| "github.com".to_string(), |s| (*s).to_string());
+        let a_expl = check::explain_domain(net_policy, &allowed_host, 443, true);
+        items.push(check::CheckItem {
+            name: format!("reach {allowed_host}"),
+            category: "network".to_string(),
+            target: format!("{allowed_host}:443"),
+            decision: a_expl.decision,
+            expected: Some(check::Decision::Allowed),
+            reason: a_expl.reason,
+            fix: a_expl.fix,
+            note: None,
+        });
+
+        // Blocked: the cloud-metadata IP (SSRF) — always refused, never leaves cplt.
+        let b_expl = check::explain_domain(net_policy, "169.254.169.254", 443, true);
+        items.push(check::CheckItem {
+            name: "reach metadata IP (SSRF)".to_string(),
+            category: "network".to_string(),
+            target: "169.254.169.254:443".to_string(),
+            decision: b_expl.decision,
+            expected: Some(check::Decision::Blocked),
+            reason: b_expl.reason,
+            fix: b_expl.fix,
+            note: None,
+        });
+    } else {
+        items.push(check::CheckItem {
+            name: "domain filtering".to_string(),
+            category: "network".to_string(),
+            target: "(proxy)".to_string(),
+            decision: check::Decision::Inconclusive,
+            expected: None,
+            reason: "the CONNECT proxy is disabled — cplt is not filtering domains this run."
+                .to_string(),
+            fix: Some(
+                "enable it with --with-proxy, or --preset strict for a full lockdown.".to_string(),
+            ),
+            note: Some("network enforcement not tested".to_string()),
+        });
+    }
+
+    check::Report::new(agent_name, preset_name, true, items)
+}
+
+/// A note for a baseline (expected-allowed) probe that unexpectedly failed —
+/// usually means the sandbox itself is unavailable here.
+fn baseline_note(decision: check::Decision) -> Option<String> {
+    match decision {
+        check::Decision::Allowed => None,
+        check::Decision::Inconclusive => Some("sandbox probe could not be spawned".to_string()),
+        check::Decision::Blocked => Some(
+            "baseline access failed — the sandbox may be unavailable here \
+             (e.g. running inside another sandbox)"
+                .to_string(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_path_check(
+    prepared: &sandbox::PreparedSandbox,
+    policy: &sandbox::LandlockPolicy,
+    resolved: &config::Resolved,
+    disabled: &[sandbox::HardeningCategory],
+    home_dir: &Path,
+    project_dir: &Path,
+    agent_name: String,
+    preset_name: Option<String>,
+    path: &Path,
+    write: bool,
+) -> check::Report {
+    let expl = check::explain_path(policy, home_dir, project_dir, path);
+    let mut items = Vec::new();
+
+    let read_dec = probe_read(prepared, resolved, disabled, path);
+    let note = mismatch_note(read_dec, expl.read_decision());
+    items.push(check::CheckItem {
+        name: "read".to_string(),
+        category: "filesystem".to_string(),
+        target: format!("{} (read)", path.display()),
+        decision: read_dec,
+        expected: None,
+        reason: expl.reason.clone(),
+        fix: expl.fix.clone(),
+        note,
+    });
+
+    if write {
+        let write_dec = probe_write(prepared, resolved, disabled, path);
+        let (reason, fix) = if expl.write {
+            ("covered by a writable rule.".to_string(), None)
+        } else if expl.credential {
+            (
+                "protected path — writes are denied (deny-by-default).".to_string(),
+                None,
+            )
+        } else {
+            (
+                "not covered by any write rule (deny-by-default).".to_string(),
+                Some("grant write with --allow-write <PATH>.".to_string()),
+            )
+        };
+        let note = if write_dec == check::Decision::Inconclusive {
+            Some("path does not exist — cannot probe write without creating it".to_string())
+        } else {
+            mismatch_note(write_dec, expl.write_decision())
+        };
+        items.push(check::CheckItem {
+            name: "write".to_string(),
+            category: "filesystem".to_string(),
+            target: format!("{} (write)", path.display()),
+            decision: write_dec,
+            expected: None,
+            reason,
+            fix,
+            note,
+        });
+    }
+
+    check::Report::new(agent_name, preset_name, false, items)
+}
+
+/// When the live probe disagrees with the static model, the probe is
+/// authoritative — surface the difference so the explanation stays honest
+/// (e.g. a macOS SBPL deny-subpath the Landlock model cannot express).
+fn mismatch_note(probe: check::Decision, model: check::Decision) -> Option<String> {
+    if probe == check::Decision::Inconclusive || probe == model {
+        None
+    } else {
+        Some(format!(
+            "live probe says {}, the policy model predicted {} (the probe is authoritative)",
+            probe.as_str(),
+            model.as_str()
+        ))
+    }
+}
+
+/// Replicate the live proxy's post-DNS resolved-IP SSRF guard for `cplt check
+/// net`. `classify_connect`/`explain_domain` classify PRE-DNS only, but
+/// `handle_connect` ALSO runs `resolved_ip_is_blocked` AFTER DNS — blocking a
+/// public host whose A record points at a private/link-local IP
+/// (10.x/172.16.x/192.168.x/169.254.169.254) with BLOCKED-PRIVATE-RESOLVED.
+///
+/// Returns `Some(blocked item)` when the resolved IP is blocked (so check
+/// reports BLOCKED, matching live enforcement, and never runs the reachability
+/// probe for such a target); returns `None` when the resolved IP passes the
+/// guard OR the host does not resolve here (in which case the pre-DNS ALLOWED
+/// verdict stands and `probe_reachable` reports the resolution failure honestly,
+/// exactly as the live proxy would then hit DNS-FAIL rather than a policy block).
+///
+/// Uses the same resolver ([`proxy::resolve_socket_addr`]) and guard
+/// ([`proxy::resolved_ip_is_blocked`]) as the live path, with the same
+/// localhost-opt-in and `allow_private_domains` semantics.
+fn resolved_ip_block_item(
+    net_policy: &proxy::NetPolicy,
+    host: &str,
+    port: u16,
+) -> Option<check::CheckItem> {
+    let addr = proxy::resolve_socket_addr(host, port)?;
+    let localhost_opt_in =
+        net_policy.allow_localhost_any || net_policy.allow_localhost_ports.contains(&port);
+    let host_is_private_domain = proxy::is_domain_match(host, &net_policy.private_domains);
+    if !proxy::resolved_ip_is_blocked(&addr.ip(), host_is_private_domain, localhost_opt_in) {
+        return None;
+    }
+    Some(check::CheckItem {
+        name: "BLOCKED-PRIVATE-RESOLVED".to_string(),
+        category: "network".to_string(),
+        target: format!("{host}:{port}"),
+        decision: check::Decision::Blocked,
+        expected: None,
+        reason: format!(
+            "{host} resolves to {} — a private / loopback / link-local IP the proxy blocks \
+             AFTER DNS (BLOCKED-PRIVATE-RESOLVED) as an SSRF / DNS-rebinding safeguard \
+             (e.g. cloud metadata 169.254.169.254, internal services).",
+            addr.ip()
+        ),
+        fix: Some(
+            "for a trusted internal host use --allow-private-domains <DOMAIN>; \
+             for a local dev server use --allow-localhost <PORT>."
+                .to_string(),
+        ),
+        note: None,
+    })
+}
+
+fn build_net_check(
+    net_policy: &proxy::NetPolicy,
+    proxy_enabled: bool,
+    target: &str,
+    no_connect: bool,
+    agent_name: String,
+    preset_name: Option<String>,
+) -> check::Report {
+    let (host, port) = split_host_port(target);
+    let expl = check::explain_domain(net_policy, &host, port, proxy_enabled);
+
+    // The live proxy applies a SECOND, post-DNS guard once the pre-DNS gates in
+    // `classify_connect` pass. Mirror it before trusting an ALLOWED verdict so
+    // check never reports ALLOWED — nor probes reachability (which cplt runs
+    // OUTSIDE the sandbox, where private IPs ARE reachable) — for a target the
+    // live proxy would block on its resolved IP.
+    if proxy_enabled
+        && expl.decision == check::Decision::Allowed
+        && let Some(item) = resolved_ip_block_item(net_policy, &host, port)
+    {
+        return check::Report::new(agent_name, preset_name, false, vec![item]);
+    }
+
+    let note = if !no_connect && expl.decision == check::Decision::Allowed && proxy_enabled {
+        Some(probe_reachable(&host, port))
+    } else {
+        None
+    };
+
+    let item = check::CheckItem {
+        name: expl.status.clone(),
+        category: "network".to_string(),
+        target: format!("{host}:{port}"),
+        decision: expl.decision,
+        expected: None,
+        reason: expl.reason,
+        fix: expl.fix,
+        note,
+    };
+    check::Report::new(agent_name, preset_name, false, vec![item])
+}
+
+fn build_exec_check(
+    resolved: &config::Resolved,
+    project_dir: &Path,
+    cmd: &[String],
+    agent_name: String,
+    preset_name: Option<String>,
+) -> check::Report {
+    let ctx = check::ExecContext {
+        allow_docker: resolved.allow_docker,
+        allow_tmp_exec: resolved.allow_tmp_exec,
+        gh_guard: &resolved.gh_guard,
+        git_guard: &resolved.git_guard,
+        project_dir,
+    };
+    let expl = check::explain_exec(cmd, &ctx);
+    let item = check::CheckItem {
+        name: "exec".to_string(),
+        category: "exec".to_string(),
+        target: cmd.join(" "),
+        decision: expl.decision,
+        expected: None,
+        reason: expl.reason,
+        fix: expl.fix,
+        note: None,
+    };
+    check::Report::new(agent_name, preset_name, false, vec![item])
 }
 
 fn run_doctor() -> ExitCode {
@@ -2128,6 +4167,7 @@ fn display_repo_config(loaded: &repo_config::LoadedRepoConfig, project_dir: &std
         let bools: &[(&str, Option<bool>)] = &[
             ("allow_localhost_any", rc.propose.allow_localhost_any),
             ("allow_jvm_attach", rc.propose.allow_jvm_attach),
+            ("allow_msbuild", rc.propose.allow_msbuild),
             ("allow_docker", rc.propose.allow_docker),
             ("allow_tmp_exec", rc.propose.allow_tmp_exec),
             ("allow_gpg_signing", rc.propose.allow_gpg_signing),
@@ -2284,16 +4324,13 @@ fn run_config_set(
         }
     };
 
-    // Dangerous key safeguard
-    if op.key_info.dangerous
-        && !unset
-        && let Some(val) = value
-        && val == "true"
+    if !unset
         && !force
+        && let Some(val) = value
+        && let Some(reason) = config::security_confirmation(op.key_info, val, false)
     {
         ui::error(&format!(
-            "{key} is a dangerous setting — it weakens sandbox security.\n  \
-             Add --force to confirm: cplt config set {key} true --force"
+            "{key} = {val} {reason}.\n  Add --force to confirm: cplt config set {key} {val} --force"
         ));
         return ExitCode::FAILURE;
     }
@@ -2455,20 +4492,16 @@ fn run_config_set_repo(
         return ExitCode::FAILURE;
     }
 
-    // Write back
     let output = doc.to_string();
-    if let Err(e) = std::fs::write(&repo_config_path, &output) {
-        ui::error(&format!("cannot write {}: {e}", repo_config_path.display()));
+    if let Err(e) = repo_config::parse_and_validate(&output) {
+        ui::error(&format!(
+            "refusing to write invalid .cplt.toml: {e}\n  No changes were saved."
+        ));
         return ExitCode::FAILURE;
     }
-
-    // Validate the result parses and passes safety checks
-    if let Err(e) = repo_config::parse_and_validate(&output) {
-        eprintln!(
-            "{}[cplt] Warning: written .cplt.toml has validation issues: {e}{}\n  The file was saved but may not load correctly.",
-            ui::color(ui::YELLOW),
-            ui::color(ui::RESET)
-        );
+    if let Err(e) = config::write_repo_document_atomically(&repo_config_path, &doc) {
+        ui::error(&format!("cannot write {}: {e}", repo_config_path.display()));
+        return ExitCode::FAILURE;
     }
 
     // User feedback
@@ -2809,6 +4842,23 @@ fn trust_show(project_dir: &std::path::Path, loaded: &repo_config::LoadedRepoCon
         if hash_mismatch {
             println!("{blue}[cplt]{nc}  {red}⚠ Permissions have changed since last approval!{nc}");
             println!("{blue}[cplt]{nc}  {red}  Run `cplt trust accept --all` to re-approve.{nc}");
+        }
+
+        // Finding 4: approval is bound to the local checkout path. If this repo's
+        // origin matches a trusted entry but sits at a different path, the keys
+        // shown above will NOT auto-apply — surface that honestly.
+        if !trust::approved_path_matches(entry, project_dir) {
+            println!(
+                "{blue}[cplt]{nc}  {red}⚠ Approved at a different path ({}) — not auto-trusted here.{nc}",
+                if entry.repo.path.is_empty() {
+                    "unrecorded"
+                } else {
+                    &entry.repo.path
+                }
+            );
+            println!(
+                "{blue}[cplt]{nc}  {red}  Run `cplt trust accept` to approve at this path.{nc}"
+            );
         }
     } else if has_pending {
         println!();
@@ -3383,11 +5433,16 @@ fn start_denial_stream() -> Option<std::process::Child> {
 /// an update. Writes to that directory are denied inside the sandbox to prevent
 /// write-then-exec attacks, so the extraction must happen outside.
 ///
-/// Uses the binary's identity (path + inode + size + mtime) as a cache key
-/// rather than `--version` output, because pre-release builds can report a
-/// base version (e.g. `1.0.32`) while the SEA loader extracts to a different
-/// directory (e.g. `1.0.32-1-73748`). After extraction, we discover the actual
-/// directory created and verify its `.extraction-complete` marker.
+/// The fast-path cache key is the binary's identity (path + inode + size +
+/// mtime). When that misses, we run `copilot --version` to trigger extraction
+/// and detect the newly created directory by its `.extraction-complete` marker.
+/// If no new directory appears, we accept a pre-existing extraction only when it
+/// matches the version copilot reports (exact or `"{version}-"` prefix, since
+/// pre-release builds may report `1.0.32` while extracting to `1.0.32-1-73748`).
+/// A stale OLD-version directory is never accepted — otherwise the sandboxed
+/// session would re-extract the current version and hit EPERM on the write-
+/// denied cache.
+///
 /// Returns Ok(()) if extraction is confirmed or not needed, Err(message) if it
 /// failed and entering the sandbox would cause EPERM on copilot/pkg writes.
 #[cfg(target_os = "macos")]
@@ -3460,10 +5515,12 @@ fn ensure_copilot_extracted(
     // during Node.js startup, before any CLI logic. We use `--version` which
     // triggers extraction then exits cleanly (more reliable than `-p ""`
     // which may hang waiting for input in newer versions).
+    // stdout is piped (not null) so we can read the reported version string,
+    // used below to verify the CURRENT version is extracted (not a stale one).
     let child = std::process::Command::new(copilot_bin)
         .args(["--no-auto-update", "--version"])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn();
 
@@ -3476,6 +5533,7 @@ fn ensure_copilot_extracted(
             ));
         }
     };
+    let mut child_stdout = child.stdout.take();
 
     // Poll for extraction completion. We check for both:
     // 1. A new directory with `.extraction-complete` marker (normal success)
@@ -3515,20 +5573,51 @@ fn ensure_copilot_extracted(
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    // If extraction is still in flight when the poll loop ends, give it time to
+    // finish instead of killing it. Interrupting a legitimate extraction leaves
+    // a partial (marker-less) dir, which forces the sandboxed session to
+    // re-extract — and that write is denied inside the sandbox (EPERM).
+    if extracted_dir_name.is_none() && has_extracting_dir(&pkg_base) {
+        for _ in 0..240 {
+            if let Some(name) = find_new_extracted_dir(&pkg_base, &dirs_before) {
+                extracted_dir_name = Some(name);
+                break;
+            }
+            if !has_extracting_dir(&pkg_base) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     let _ = child.kill();
     let _ = child.wait();
+
+    // Read the version copilot reported (printed during the same startup that
+    // performs extraction). Used to verify the CURRENT version is extracted.
+    let reported_version = child_stdout.take().and_then(|mut out| {
+        use std::io::Read;
+        let mut s = String::new();
+        out.read_to_string(&mut s).ok()?;
+        parse_copilot_version(&s)
+    });
 
     // Final check after process exit
     if extracted_dir_name.is_none() {
         extracted_dir_name = find_new_extracted_dir(&pkg_base, &dirs_before);
     }
 
-    // If --version didn't produce a new dir, check if copilot already has a
-    // valid extraction on disk. This handles two cases:
-    //   1. Migration: first cplt run on a system with pre-existing extraction
-    //   2. Lazy SEA: newer copilot versions may not extract on --version alone
+    // If --version didn't produce a new dir, check whether the CURRENT version
+    // is already extracted on disk. This handles the migration case (first cplt
+    // run on a system with a pre-existing extraction). When the version is
+    // known we MUST match it — a stale old-version dir is not proof that the
+    // current version is extracted (otherwise the sandboxed session re-extracts
+    // and hits EPERM). Fall back to any-complete only when version is unknown.
     if extracted_dir_name.is_none() {
-        extracted_dir_name = find_any_complete_dir(&pkg_base);
+        extracted_dir_name = match reported_version {
+            Some(ref v) => find_complete_dir_for_version(&pkg_base, v),
+            None => find_any_complete_dir(&pkg_base),
+        };
     }
 
     // If no extraction dir exists anywhere, this copilot doesn't use SEA
@@ -3542,9 +5631,12 @@ fn ensure_copilot_extracted(
     // startup (and thus extraction) in case --version uses a lazy code path.
     if extracted_dir_name.is_none() {
         extracted_dir_name = try_extraction_fallback(copilot_bin, &pkg_base, &dirs_before);
-        // Check again for any complete dir after fallback
+        // Check again for the current version's complete dir after fallback.
         if extracted_dir_name.is_none() {
-            extracted_dir_name = find_any_complete_dir(&pkg_base);
+            extracted_dir_name = match reported_version {
+                Some(ref v) => find_complete_dir_for_version(&pkg_base, v),
+                None => find_any_complete_dir(&pkg_base),
+            };
         }
     }
 
@@ -3635,11 +5727,12 @@ fn ensure_copilot_extracted_linux(
     // Snapshot existing extraction dirs so we can detect the new one.
     let dirs_before = extraction_dirs(&pkg_base);
 
-    // Run copilot briefly to trigger SEA extraction.
+    // Run copilot briefly to trigger SEA extraction. stdout is piped so we can
+    // read the reported version and verify the CURRENT version is extracted.
     let child = std::process::Command::new(copilot_bin)
         .args(["--no-auto-update", "--version"])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn();
 
@@ -3652,6 +5745,7 @@ fn ensure_copilot_extracted_linux(
             ));
         }
     };
+    let mut child_stdout = child.stdout.take();
 
     // Poll for extraction completion.
     let mut extracted_dir_name: Option<String> = None;
@@ -3683,17 +5777,45 @@ fn ensure_copilot_extracted_linux(
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    // If extraction is still in flight when the poll loop ends, give it time to
+    // finish instead of killing it (interrupting forces an in-sandbox re-extract
+    // that hits EPERM on the write-denied cache).
+    if extracted_dir_name.is_none() && has_extracting_dir(&pkg_base) {
+        for _ in 0..240 {
+            if let Some(name) = find_new_extracted_dir(&pkg_base, &dirs_before) {
+                extracted_dir_name = Some(name);
+                break;
+            }
+            if !has_extracting_dir(&pkg_base) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
     let _ = child.kill();
     let _ = child.wait();
+
+    let reported_version = child_stdout.take().and_then(|mut out| {
+        use std::io::Read;
+        let mut s = String::new();
+        out.read_to_string(&mut s).ok()?;
+        parse_copilot_version(&s)
+    });
 
     // Final check after process exit
     if extracted_dir_name.is_none() {
         extracted_dir_name = find_new_extracted_dir(&pkg_base, &dirs_before);
     }
 
-    // Check if copilot already has a valid extraction on disk (migration case).
+    // Migration case: a pre-existing extraction. When the version is known we
+    // MUST match it — a stale old-version dir is not proof the current version
+    // is extracted (otherwise the sandboxed session re-extracts → EPERM).
     if extracted_dir_name.is_none() {
-        extracted_dir_name = find_any_complete_dir(&pkg_base);
+        extracted_dir_name = match reported_version {
+            Some(ref v) => find_complete_dir_for_version(&pkg_base, v),
+            None => find_any_complete_dir(&pkg_base),
+        };
     }
 
     // If no extraction dir exists anywhere, this copilot doesn't use SEA.
@@ -3705,7 +5827,10 @@ fn ensure_copilot_extracted_linux(
     if extracted_dir_name.is_none() {
         extracted_dir_name = try_extraction_fallback(copilot_bin, &pkg_base, &dirs_before);
         if extracted_dir_name.is_none() {
-            extracted_dir_name = find_any_complete_dir(&pkg_base);
+            extracted_dir_name = match reported_version {
+                Some(ref v) => find_complete_dir_for_version(&pkg_base, v),
+                None => find_any_complete_dir(&pkg_base),
+            };
         }
     }
 
@@ -3868,6 +5993,62 @@ fn find_any_complete_dir(pkg_base: &Path) -> Option<String> {
     dirs.into_iter().next().map(|(name, _)| name)
 }
 
+/// Parse the semantic version from `copilot --version` output.
+///
+/// e.g. `"GitHub Copilot CLI 1.0.63."` -> `Some("1.0.63")`. Accepts an optional
+/// pre-release suffix (`1.0.63-2`). Returns `None` if no version token is found.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn parse_copilot_version(output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|tok| {
+        let v = tok.trim_end_matches('.');
+        let mut parts = v.splitn(3, '.');
+        let major = parts.next()?;
+        let minor = parts.next()?;
+        let patch = parts.next()?;
+        let numeric = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        // major.minor must be fully numeric; patch must START numeric so that a
+        // pre-release suffix like "63-2" is still accepted.
+        if numeric(major)
+            && numeric(minor)
+            && patch.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Find a *complete* extraction dir that matches `version`.
+///
+/// Matches the dir named exactly `version` or one prefixed `"{version}-"`
+/// (pre-release builds may report a base version while extracting to a suffixed
+/// directory, e.g. version `1.0.32` -> dir `1.0.32-1-73748`).
+///
+/// Security: this prevents a STALE old-version extraction (e.g. `1.0.62`) from
+/// being accepted as proof that the CURRENT version is extracted. Accepting a
+/// stale dir would let the preflight return success while the sandboxed session
+/// re-extracts the current version and hits EPERM on the write-denied cache.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn find_complete_dir_for_version(pkg_base: &Path, version: &str) -> Option<String> {
+    let prefix = format!("{version}-");
+    std::fs::read_dir(pkg_base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || (name != version && !name.starts_with(&prefix)) {
+                return None;
+            }
+            if pkg_base.join(&name).join(".extraction-complete").exists() {
+                Some(name)
+            } else {
+                None
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3875,6 +6056,132 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("cplt").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn observe_domains_flags_parse() {
+        let cli = parse(&["--observe-domains", "--observe-domains-out", "/tmp/obs.txt"]);
+        assert!(cli.observe_domains);
+        assert_eq!(
+            cli.observe_domains_out.as_deref(),
+            Some(Path::new("/tmp/obs.txt"))
+        );
+    }
+
+    #[test]
+    fn emit_observed_domains_writes_sorted_unique_out_file() {
+        use crate::proxy::{DomainVerdict, ObservedDomain};
+        let dir = std::env::temp_dir().join(format!("cplt-observe-emit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("domains.txt");
+        // The list is already sorted+unique (as ProxyHandle::observed_domains
+        // guarantees). The out-file is a ready-to-use allowlist, so it must
+        // contain ONLY the Allowed (permitted) hosts, bare, one per line — the
+        // Blocked host must be excluded so it is never pasted into an allowlist.
+        let observed = vec![
+            ObservedDomain {
+                host: "a.example".into(),
+                verdict: DomainVerdict::Allowed,
+                count: 2,
+            },
+            ObservedDomain {
+                host: "b.example".into(),
+                verdict: DomainVerdict::Blocked,
+                count: 1,
+            },
+            ObservedDomain {
+                host: "c.example".into(),
+                verdict: DomainVerdict::Allowed,
+                count: 1,
+            },
+        ];
+        emit_observed_domains("Copilot", &observed, Some(&out));
+        let body = std::fs::read_to_string(&out).unwrap();
+        // Allowed hosts are present, in order; the Blocked host is absent.
+        assert_eq!(body, "a.example\nc.example\n");
+        assert!(
+            !body.contains("b.example"),
+            "Blocked host must not appear in the out-file allowlist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No-leak invariant: the observe-mode allow-all override is flag-gated and
+    /// cannot weaken a normal run's domain enforcement, while an observe run
+    /// nulls the effective allowlist and forces the proxy on. Exercised at the
+    /// allowlist-resolution seam (`resolve_domain_allowlist_decision`), the
+    /// single source of truth `start_proxy_if_enabled` consumes.
+    #[test]
+    fn observe_domains_override_is_flag_gated_and_scoped_to_the_allowlist() {
+        // Sample enforcement sources. A non-empty effective allowlist means
+        // fail-closed enforcement is active; an empty one means allow-all.
+        let configured = ["configured.example".to_string()];
+        let agent_defaults = ["default.example"];
+        let effective = |d: &DomainAllowlistDecision| -> Vec<String> {
+            let mut v: Vec<String> = Vec::new();
+            if d.use_default_allowlist {
+                v.extend(agent_defaults.iter().map(|s| (*s).to_string()));
+            }
+            if d.use_allowed_file {
+                v.extend(configured.iter().cloned());
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+
+        // WITHOUT --observe-domains, default allowlist on (≈ --preset strict):
+        // enforcement preserved — effective allowlist NON-empty, proxy not forced
+        // on by observe logic, both allowlist sources honored.
+        let normal = resolve_domain_allowlist_decision(false, false, true);
+        assert!(
+            normal.use_allowed_file,
+            "normal run must honor the configured allowlist"
+        );
+        assert!(
+            normal.use_default_allowlist,
+            "normal run must keep the default allowlist"
+        );
+        assert!(
+            !normal.force_proxy_on,
+            "observe must not force the proxy on a normal run"
+        );
+        assert!(
+            !effective(&normal).is_empty(),
+            "normal run must have a NON-empty effective allowlist (enforcement preserved)"
+        );
+
+        // WITHOUT --observe-domains, only a configured allowlist file (default
+        // off): still enforced (non-empty).
+        let normal_file_only = resolve_domain_allowlist_decision(false, false, false);
+        assert!(normal_file_only.use_allowed_file);
+        assert!(!normal_file_only.force_proxy_on);
+        assert!(!effective(&normal_file_only).is_empty());
+
+        // WITH --observe-domains: the domain allowlist is nulled (allow-all) AND
+        // the proxy is forced on, regardless of a configured file or default
+        // allowlist being present.
+        let observe = resolve_domain_allowlist_decision(true, false, true);
+        assert!(
+            !observe.use_allowed_file,
+            "observe must drop the configured allowlist file"
+        );
+        assert!(
+            !observe.use_default_allowlist,
+            "observe must drop the agent default allowlist"
+        );
+        assert!(observe.force_proxy_on, "observe must force the proxy on");
+        assert!(
+            effective(&observe).is_empty(),
+            "observe must NULL the effective allowlist (allow-all)"
+        );
+
+        // The override is scoped to the domain allowlist by construction: the
+        // decision exposes only allowlist fields, so it cannot touch port/SSRF
+        // policy. And it is strictly flag-gated — the only difference between the
+        // enforced `normal` case and the allow-all `observe` case above is the
+        // observe flag; the allow_all_domains and default_allowlist inputs are
+        // identical, proving observe alone flips enforcement.
     }
 
     #[test]
@@ -3962,11 +6269,41 @@ mod tests {
     }
 
     #[test]
-    fn opencode_no_copilot_flags() {
+    fn opencode_maps_session_flags() {
+        // Bare --resume maps to opencode's --continue; --remote is dropped.
         let cli = parse(&["--resume", "--remote", "--", "-p", "fix"]);
         let args = build_copilot_args(&cli, &agent::Agent::OpenCode);
-        // OpenCode has no extra args and doesn't forward copilot flags
-        assert_eq!(args, vec!["-p", "fix"]);
+        assert_eq!(args, vec!["--continue", "-p", "fix"]);
+    }
+
+    #[test]
+    fn opencode_continue_and_session() {
+        let cli = parse(&["--continue"]);
+        let args = build_copilot_args(&cli, &agent::Agent::OpenCode);
+        assert_eq!(args, vec!["--continue"]);
+
+        let cli = parse(&["--resume=sess-7"]);
+        let args = build_copilot_args(&cli, &agent::Agent::OpenCode);
+        assert_eq!(args, vec!["--session", "sess-7"]);
+    }
+
+    #[test]
+    fn antigravity_maps_session_flags() {
+        let cli = parse(&["--continue"]);
+        let args = build_copilot_args(&cli, &agent::Agent::Antigravity);
+        assert_eq!(args, vec!["--continue"]);
+
+        let cli = parse(&["--resume=conv-9", "--", "-p", "fix"]);
+        let args = build_copilot_args(&cli, &agent::Agent::Antigravity);
+        assert_eq!(args, vec!["--conversation", "conv-9", "-p", "fix"]);
+    }
+
+    #[test]
+    fn opencode_no_auto_resume() {
+        // OpenCode is not in the auto-resume set: no args means no injected flags.
+        let cli = parse(&[]);
+        let args = build_copilot_args(&cli, &agent::Agent::OpenCode);
+        assert!(args.is_empty());
     }
 
     #[test]
@@ -3988,5 +6325,149 @@ mod tests {
         let cli = parse(&["--", "-p", "fix tests"]);
         let args = build_copilot_args(&cli, &agent::Agent::Gemini);
         assert_eq!(args, vec!["-p", "fix tests"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn parse_copilot_version_extracts_from_banner() {
+        assert_eq!(
+            parse_copilot_version("GitHub Copilot CLI 1.0.63."),
+            Some("1.0.63".to_string())
+        );
+        assert_eq!(
+            parse_copilot_version("GitHub Copilot CLI 1.0.63.\nRun 'copilot update'"),
+            Some("1.0.63".to_string())
+        );
+        // Pre-release suffix is preserved.
+        assert_eq!(
+            parse_copilot_version("Copilot 1.0.32-1"),
+            Some("1.0.32-1".to_string())
+        );
+        assert_eq!(parse_copilot_version("no version here"), None);
+        assert_eq!(parse_copilot_version(""), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn find_complete_dir_for_version_rejects_stale_old_version() {
+        let tmp = std::env::temp_dir().join(format!("cplt-ver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // Old version is fully extracted, current version is NOT.
+        std::fs::create_dir_all(tmp.join("1.0.62")).unwrap();
+        std::fs::write(tmp.join("1.0.62/.extraction-complete"), "").unwrap();
+        std::fs::create_dir_all(tmp.join("1.0.63")).unwrap(); // present but incomplete
+
+        // Must NOT accept the stale 1.0.62 dir when asking for 1.0.63.
+        assert_eq!(find_complete_dir_for_version(&tmp, "1.0.63"), None);
+        // The old version itself still resolves when explicitly requested.
+        assert_eq!(
+            find_complete_dir_for_version(&tmp, "1.0.62"),
+            Some("1.0.62".to_string())
+        );
+
+        // Once the current version completes, it is accepted.
+        std::fs::write(tmp.join("1.0.63/.extraction-complete"), "").unwrap();
+        assert_eq!(
+            find_complete_dir_for_version(&tmp, "1.0.63"),
+            Some("1.0.63".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn find_complete_dir_for_version_matches_prerelease_suffix() {
+        let tmp = std::env::temp_dir().join(format!("cplt-ver-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("1.0.32-1-73748")).unwrap();
+        std::fs::write(tmp.join("1.0.32-1-73748/.extraction-complete"), "").unwrap();
+
+        // Base version reported by --version matches the suffixed extraction dir.
+        assert_eq!(
+            find_complete_dir_for_version(&tmp, "1.0.32"),
+            Some("1.0.32-1-73748".to_string())
+        );
+        // A shorter prefix must not spuriously match (1.0.3 != 1.0.32).
+        assert_eq!(find_complete_dir_for_version(&tmp, "1.0.3"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── `cplt check net` must MATCH the live proxy's verdict ──────────────
+
+    #[test]
+    fn check_net_non_canonical_allowlist_matches_live_blocked() {
+        // FIX 1: with a non-canonical allowlist entry (`github.com:443`), the live
+        // proxy stores it verbatim and returns BLOCKED-ALLOWLIST for `github.com`
+        // (it does not verbatim-match). `build_net_policy` now parses the file with
+        // the SAME `parse_lines_file` the live cache uses, so `check net github.com`
+        // reports BLOCKED — matching live — instead of the old false ALLOWED that
+        // `parse_domain_file`'s port-stripping produced.
+        let policy = proxy::NetPolicy {
+            allowed_ports: vec![443],
+            allowed_domains: vec!["github.com:443".to_string()],
+            ..Default::default()
+        };
+        let report = build_net_check(
+            &policy,
+            true,
+            "github.com",
+            true, // no_connect
+            "copilot".to_string(),
+            None,
+        );
+        let json = report.to_json();
+        assert!(
+            json.contains("BLOCKED-ALLOWLIST"),
+            "check must match the live BLOCKED-ALLOWLIST verdict, not report ALLOWED:\n{json}"
+        );
+    }
+
+    #[test]
+    fn check_net_applies_post_dns_resolved_ip_guard() {
+        // FIX 2: `cplt check net` must apply the live proxy's post-DNS
+        // `resolved_ip_is_blocked` guard, not just the pre-DNS classify_connect
+        // gates. A host that resolves to a private / link-local IP must be reported
+        // BLOCKED-PRIVATE-RESOLVED (matching live enforcement) — never the false
+        // ALLOWED + "reachable" the old check produced by probing from cplt (which
+        // runs OUTSIDE the sandbox, where private IPs are reachable).
+        let policy = proxy::NetPolicy::default();
+
+        let item = resolved_ip_block_item(&policy, "10.0.0.1", 443)
+            .expect("a private resolved IP must be reported BLOCKED");
+        assert_eq!(item.decision, check::Decision::Blocked);
+        assert_eq!(item.name, "BLOCKED-PRIVATE-RESOLVED");
+
+        // Cloud metadata endpoint (link-local) is likewise blocked post-DNS.
+        assert!(resolved_ip_block_item(&policy, "169.254.169.254", 443).is_some());
+
+        // A public resolved IP passes the guard, so the pre-DNS ALLOWED verdict
+        // stands and reachability may then be probed.
+        assert!(resolved_ip_block_item(&policy, "1.1.1.1", 443).is_none());
+    }
+
+    #[test]
+    fn check_net_resolved_ip_guard_matches_live_optin_semantics() {
+        // Same waiver semantics as the live proxy: a host trusted via
+        // allow_private_domains that resolves private is waived, and loopback is
+        // waived ONLY when localhost access was opted into for this connection.
+        let trusted = proxy::NetPolicy {
+            private_domains: vec!["10.0.0.1".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            resolved_ip_block_item(&trusted, "10.0.0.1", 443).is_none(),
+            "allow_private_domains must waive the resolved-IP block, matching live"
+        );
+
+        // Loopback without opt-in → blocked (default no-localhost posture).
+        let no_optin = proxy::NetPolicy::default();
+        assert!(resolved_ip_block_item(&no_optin, "127.0.0.1", 443).is_some());
+
+        // Loopback with opt-in → waived (matches resolved_ip_is_blocked semantics).
+        let optin = proxy::NetPolicy {
+            allow_localhost_any: true,
+            ..Default::default()
+        };
+        assert!(resolved_ip_block_item(&optin, "127.0.0.1", 443).is_none());
     }
 }

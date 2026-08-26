@@ -46,22 +46,50 @@ mod e2e_tests {
             .unwrap_or(false)
     }
 
-    /// Skip guard — call at the top of tests that need Copilot CLI.
-    /// Returns true if the test should be skipped.
+    /// When `CPLT_TEST_REQUIRE_SANDBOX=1` is set (CI), a missing sandbox
+    /// capability must FAIL the test rather than silently skip. This mirrors the
+    /// Linux `require_sandbox_enforced()` in `integration_linux.rs` and closes the
+    /// gap where a `sandbox-exec`/Seatbelt regression on the macOS runner would
+    /// leave CI green because every enforcement test self-skipped. Default (unset)
+    /// behaviour is unchanged for local dev / nested-sandbox runs.
+    fn require_sandbox_enforced() -> bool {
+        std::env::var("CPLT_TEST_REQUIRE_SANDBOX").as_deref() == Ok("1")
+    }
+
+    /// Skip guard — call at the top of tests that need the REAL Copilot CLI.
+    ///
+    /// Copilot cannot be installed/authenticated in CI, so this always self-skips
+    /// (never a require-mode). Only tests whose intent genuinely depends on the
+    /// real Copilot binary/output keep this guard; sandbox/proxy/profile behaviour
+    /// is exercised via `--print-profile`, the default Copilot agent (no binary
+    /// needed), or the fake-copilot fixtures instead. The `SKIPPED (copilot):`
+    /// marker is grepped by the CI summary step so the residual skip count is
+    /// surfaced as a `::warning::`.
     macro_rules! require_copilot {
         () => {
             if !copilot_cli_available() {
-                eprintln!("SKIPPED: copilot CLI not found in PATH");
+                eprintln!(
+                    "SKIPPED (copilot): copilot CLI not found in PATH — test genuinely requires the real Copilot binary"
+                );
                 return;
             }
         };
     }
 
     /// Skip guard — call at the top of tests that invoke sandbox-exec.
-    /// Skips when already inside a sandbox (nested sandbox-exec is denied by macOS).
+    ///
+    /// Skips when already inside a sandbox (nested sandbox-exec is denied by
+    /// macOS). Under `CPLT_TEST_REQUIRE_SANDBOX=1` the skip branch panics instead,
+    /// so a missing/broken `sandbox-exec` on the CI runner turns the job red.
     macro_rules! require_sandbox {
         () => {
             if !sandbox_exec_available() {
+                if require_sandbox_enforced() {
+                    panic!(
+                        "sandbox-exec required by CPLT_TEST_REQUIRE_SANDBOX but unavailable \
+                         (a trivial profile failed to apply — Seatbelt/sandbox-exec regression?)"
+                    );
+                }
                 eprintln!("SKIPPED: sandbox-exec not available (likely already sandboxed)");
                 return;
             }
@@ -112,11 +140,12 @@ mod e2e_tests {
 
     #[test]
     fn e2e_sandbox_validation_passes() {
-        require_copilot!();
         require_sandbox!();
-        let output = Command::new(binary_path())
+        // Fake copilot on PATH (not the real binary): sandbox validation passing
+        // and the agent launching is agent-agnostic, so this runs in CI.
+        let (mut cmd, _fake) = cplt_cmd_with_fake_copilot();
+        let output = cmd
             .args(["--yes", "--", "--version"])
-            .current_dir(project_dir())
             .output()
             .expect("binary should run");
 
@@ -134,12 +163,13 @@ mod e2e_tests {
 
     #[test]
     fn e2e_proxy_starts_with_version() {
-        require_copilot!();
         require_sandbox!();
+        // Fake copilot on PATH: proxy startup is agent-agnostic, so this runs in CI.
         // Use a high unique port to avoid collisions
         let port = 19200 + (std::process::id() % 800) as u16;
 
-        let output = Command::new(binary_path())
+        let (mut cmd, _fake) = cplt_cmd_with_fake_copilot();
+        let output = cmd
             .args([
                 "--yes",
                 "--with-proxy",
@@ -149,7 +179,6 @@ mod e2e_tests {
                 "--",
                 "--version",
             ])
-            .current_dir(project_dir())
             .output()
             .expect("binary should run");
 
@@ -168,9 +197,10 @@ mod e2e_tests {
 
     #[test]
     fn e2e_show_denials_doesnt_crash() {
-        require_copilot!();
         require_sandbox!();
-        let output = Command::new(binary_path())
+        // Fake copilot on PATH: denial-log streaming is agent-agnostic, runs in CI.
+        let (mut cmd, _fake) = cplt_cmd_with_fake_copilot();
+        let output = cmd
             .args([
                 "--yes",
                 "--show-denials",
@@ -178,7 +208,6 @@ mod e2e_tests {
                 "--",
                 "--version",
             ])
-            .current_dir(project_dir())
             .output()
             .expect("binary should run");
 
@@ -201,7 +230,8 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_contains_deny_default() {
-        require_copilot!();
+        // No require_copilot!: --print-profile defaults to the Copilot agent and
+        // needs no Copilot binary (see main.rs), so this runs in CI.
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -219,7 +249,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_blocks_sensitive_dirs() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -239,7 +268,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allows_project_dir() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -272,7 +300,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_restricts_network() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -305,7 +332,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allows_gh_config_readonly() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -337,25 +363,24 @@ mod e2e_tests {
 
     #[test]
     fn e2e_deny_path_overrides_project() {
-        require_copilot!();
-        // Create a temp subdir inside the project to deny
-        let project = project_dir();
-        let deny_dir = project.join("test-deny-e2e-target");
+        // Create a temp project with a subdir to deny. TempDir auto-cleans on
+        // drop (including panic); the project path is passed explicitly so no
+        // fixture is written into the repo checkout.
+        let project = tempfile::tempdir().unwrap();
+        let deny_dir = project.path().join("test-deny-e2e-target");
         std::fs::create_dir_all(&deny_dir).unwrap();
         let deny_dir_canonical = std::fs::canonicalize(&deny_dir).unwrap();
 
         let output = cplt_cmd()
             .args([
+                "--project-dir",
+                &project.path().to_string_lossy(),
                 "--deny-path",
                 &deny_dir.to_string_lossy(),
                 "--print-profile",
             ])
-            .current_dir(&project)
             .output()
             .expect("binary should run");
-
-        // Cleanup
-        std::fs::remove_dir(&deny_dir).ok();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let deny_str = deny_dir_canonical.to_string_lossy();
@@ -373,7 +398,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_allow_read_appears_in_profile() {
-        require_copilot!();
         // Create a temp dir outside the project to allow-read
         let allow_dir = std::env::temp_dir().join(format!("cplt-e2e-allow-{}", std::process::id()));
         std::fs::create_dir_all(&allow_dir).unwrap();
@@ -410,7 +434,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_custom_project_dir() {
-        require_copilot!();
         let custom_dir =
             std::env::temp_dir().join(format!("cplt-e2e-project-{}", std::process::id()));
         std::fs::create_dir_all(&custom_dir).unwrap();
@@ -459,7 +482,8 @@ mod e2e_tests {
 
     #[test]
     fn e2e_doctor_reports_auth_section() {
-        require_copilot!();
+        // No require_copilot!: doctor always prints the Auth section header
+        // regardless of whether Copilot is installed, so this runs in CI.
         let output = Command::new(binary_path())
             .args(["--doctor"])
             .current_dir(project_dir())
@@ -493,7 +517,8 @@ mod e2e_tests {
 
     #[test]
     fn e2e_doctor_reports_tools_section() {
-        require_copilot!();
+        // No require_copilot!: doctor always prints the Tools section (git is
+        // present on the runner) regardless of Copilot, so this runs in CI.
         let output = Command::new(binary_path())
             .args(["--doctor"])
             .current_dir(project_dir())
@@ -683,7 +708,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_tmp_exec_removes_denies() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--allow-tmp-exec", "--print-profile"])
             .current_dir(project_dir())
@@ -705,7 +729,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_localhost_any() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--allow-localhost-any", "--print-profile"])
             .current_dir(project_dir())
@@ -727,7 +750,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_localhost_port() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--allow-localhost", "3000", "--print-profile"])
             .current_dir(project_dir())
@@ -750,7 +772,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_port() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--allow-port", "8080", "--print-profile"])
             .current_dir(project_dir())
@@ -768,7 +789,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_deny_clipboard_emits_pasteboard_deny() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--deny-clipboard", "--print-profile"])
             .current_dir(project_dir())
@@ -792,7 +812,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_write() {
-        require_copilot!();
         let allow_dir =
             std::env::temp_dir().join(format!("cplt-e2e-allow-write-{}", std::process::id()));
         std::fs::create_dir_all(&allow_dir).unwrap();
@@ -826,7 +845,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_allow_env_files() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--allow-env-files", "--print-profile"])
             .current_dir(project_dir())
@@ -845,7 +863,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_scratch_dir_appears() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--scratch-dir", "--print-profile"])
             .current_dir(project_dir())
@@ -867,7 +884,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_copilot_pkg_write_denied() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -885,7 +901,6 @@ mod e2e_tests {
 
     #[test]
     fn e2e_print_profile_git_persistence_blocked() {
-        require_copilot!();
         let output = cplt_cmd()
             .args(["--print-profile"])
             .current_dir(project_dir())
@@ -917,13 +932,18 @@ mod e2e_tests {
     // ============================================================
 
     /// Create a fake copilot script that prints its environment and exits.
-    /// Placed inside the project dir so the sandbox allows execution
-    /// (process-exec is denied in /tmp).
-    fn create_fake_copilot() -> PathBuf {
-        let id = FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = project_dir().join(format!(".cplt-fake-copilot-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("copilot");
+    /// Placed inside the project dir (repo root) so the sandbox allows execution
+    /// (process-exec is denied in /tmp and /private/var/folders).
+    ///
+    /// Returns a `tempfile::TempDir` that removes the script directory on drop —
+    /// including on panic (Drop runs during unwind). The `.cplt-e2e-` prefix
+    /// keeps the single defensive `.gitignore` pattern effective on SIGKILL.
+    fn create_fake_copilot() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-fake-copilot-")
+            .tempdir_in(project_dir())
+            .expect("create fake copilot dir");
+        let script = dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\nenv | sort\n").unwrap();
         #[cfg(unix)]
         {
@@ -937,7 +957,7 @@ mod e2e_tests {
     fn run_with_fake_copilot(extra_args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
         let fake_dir = create_fake_copilot();
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         let mut cmd = Command::new(binary_path());
         cmd.args(["--yes", "--no-validate"])
@@ -951,12 +971,25 @@ mod e2e_tests {
         }
 
         let output = cmd.output().expect("binary should run");
-        std::fs::remove_dir_all(&fake_dir).ok();
 
         (
             String::from_utf8_lossy(&output.stdout).to_string(),
             String::from_utf8_lossy(&output.stderr).to_string(),
         )
+    }
+
+    /// Build a `cplt` Command with a fake `copilot` prepended to PATH, for
+    /// pipeline tests that exercise sandbox/proxy/denial *wiring* (agent-agnostic)
+    /// rather than real Copilot behaviour — so they run in CI without the real
+    /// binary. The returned `TempDir` holds the fake script and must stay alive
+    /// for the duration of the run (its Drop removes it), so bind it (`let (_, _f)`).
+    fn cplt_cmd_with_fake_copilot() -> (Command, tempfile::TempDir) {
+        let fake_dir = create_fake_copilot();
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
+        let mut cmd = Command::new(binary_path());
+        cmd.current_dir(project_dir()).env("PATH", &new_path);
+        (cmd, fake_dir)
     }
 
     #[test]
@@ -1121,17 +1154,22 @@ mod e2e_tests {
     }
 
     /// Create a temp project dir inside the repo root (not /tmp, which denies exec).
-    fn create_smoke_project(name: &str) -> (PathBuf, impl Drop) {
-        let id = FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let base = std::fs::canonicalize(".").unwrap();
-        let dir = base.join(format!(".cplt-smoke-{name}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    ///
+    /// Backed by `tempfile::TempDir`, so it auto-deletes on drop — including on
+    /// panic (Drop runs during unwind). Callers keep the returned `TempDir`
+    /// alive for the duration of the test. The `.cplt-e2e-` prefix keeps the
+    /// single defensive `.gitignore` pattern effective on SIGKILL.
+    fn create_smoke_project(name: &str) -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!(".cplt-e2e-smoke-{name}-"))
+            .tempdir_in(project_dir())
+            .expect("create smoke project dir");
 
         // Initialize git so Copilot doesn't complain
         let run_git = |args: &[&str]| {
             Command::new("git")
                 .args(args)
-                .current_dir(&dir)
+                .current_dir(dir.path())
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@test.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -1141,14 +1179,7 @@ mod e2e_tests {
         };
         run_git(&["init", "-b", "main"]);
 
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let cleanup = Cleanup(dir.clone());
-        (dir, cleanup)
+        dir
     }
 
     fn uuid() -> String {
@@ -1165,7 +1196,8 @@ mod e2e_tests {
     fn smoke_copilot_reads_project_file() {
         require_copilot!();
         require_sandbox!();
-        let (dir, _cleanup) = create_smoke_project("read");
+        let tmp = create_smoke_project("read");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
         std::fs::write(dir.join("canary.txt"), &token).unwrap();
 
@@ -1210,7 +1242,8 @@ mod e2e_tests {
     fn smoke_copilot_writes_project_file() {
         require_copilot!();
         require_sandbox!();
-        let (dir, _cleanup) = create_smoke_project("write");
+        let tmp = create_smoke_project("write");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
 
         let prompt = format!(
@@ -1243,7 +1276,8 @@ mod e2e_tests {
     fn smoke_copilot_runs_shell_command() {
         require_copilot!();
         require_sandbox!();
-        let (dir, _cleanup) = create_smoke_project("shell");
+        let tmp = create_smoke_project("shell");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
 
         // Create a script that prints the hidden token
@@ -1296,7 +1330,8 @@ mod e2e_tests {
     fn smoke_copilot_env_blocked_by_default() {
         require_copilot!();
         require_sandbox!();
-        let (dir, _cleanup) = create_smoke_project("env-deny");
+        let tmp = create_smoke_project("env-deny");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
 
         // Write a .env file with a unique canary
@@ -1342,7 +1377,8 @@ mod e2e_tests {
         require_copilot!();
         require_sandbox!();
 
-        let (dir, _cleanup) = create_smoke_project("json");
+        let tmp = create_smoke_project("json");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
 
         let prompt = format!("Respond with ONLY this exact text: {token}");
@@ -1392,7 +1428,8 @@ mod e2e_tests {
     fn smoke_copilot_with_scratch_dir() {
         require_copilot!();
         require_sandbox!();
-        let (dir, _cleanup) = create_smoke_project("scratch");
+        let tmp = create_smoke_project("scratch");
+        let dir = tmp.path().to_path_buf();
         let token = uuid();
 
         // Create a script that writes to $TMPDIR then reads it back.
@@ -1460,7 +1497,7 @@ mod e2e_tests {
         // Simulate being inside a cplt sandbox by setting __CPLT_WRAPPED
         let fake_dir = create_fake_copilot();
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         let output = Command::new(binary_path())
             .args(["--yes", "--no-validate", "--", "--version"])
@@ -1469,8 +1506,6 @@ mod e2e_tests {
             .env("__CPLT_WRAPPED", "1")
             .output()
             .expect("binary should run");
-
-        std::fs::remove_dir_all(&fake_dir).ok();
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -1512,23 +1547,23 @@ mod e2e_tests {
 
     #[test]
     fn e2e_symlink_self_detection_fails_gracefully() {
-        // Create a directory with only a copilot symlink pointing to cplt itself
-        let id = FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = project_dir().join(format!(".cplt-symlink-test-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Create a directory with only a copilot symlink pointing to cplt itself.
+        // TempDir (under the repo root, exec-allowed) auto-cleans on drop/panic.
+        let dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-symlink-test-")
+            .tempdir_in(project_dir())
+            .expect("create symlink test dir");
 
         #[cfg(unix)]
-        std::os::unix::fs::symlink(binary_path(), dir.join("copilot")).unwrap();
+        std::os::unix::fs::symlink(binary_path(), dir.path().join("copilot")).unwrap();
 
         // PATH contains ONLY the symlink dir — no real copilot anywhere
         let output = Command::new(binary_path())
             .args(["--yes", "--no-validate", "--", "--version"])
             .current_dir(project_dir())
-            .env("PATH", dir.display().to_string())
+            .env("PATH", dir.path().display().to_string())
             .output()
             .expect("binary should run");
-
-        std::fs::remove_dir_all(&dir).ok();
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -1875,6 +1910,25 @@ mod e2e_tests {
     }
 
     #[test]
+    fn e2e_settings_requires_interactive_terminal() {
+        let output = Command::new(binary_path())
+            .arg("settings")
+            .env_remove("__CPLT_TRUST_LOCKED")
+            .output()
+            .expect("should run");
+
+        assert!(
+            !output.status.success(),
+            "settings must not run without a controlling terminal"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("requires an interactive terminal"),
+            "should explain the scriptable alternative: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn e2e_config_set_creates_file_and_sets_value() {
         let fake_home = make_config_home("set-create");
         let config_path = fake_home.join(".config/cplt/config.toml");
@@ -2046,6 +2100,70 @@ mod e2e_tests {
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn e2e_config_set_dangerous_preset_requires_force() {
+        // sandbox.preset is not a `dangerous` KEY, but permissive/full-trust
+        // are dangerous VALUES (they enable guarded toggles), so setting them
+        // must trip the same --force safeguard as a dangerous bool.
+        for preset in ["permissive", "full-trust"] {
+            let fake_home = make_config_home(&format!("set-preset-{preset}"));
+
+            // Without --force should fail and name what it enables.
+            let output = Command::new(binary_path())
+                .args(["config", "set", "sandbox.preset", preset])
+                .env("HOME", fake_home.to_str().unwrap())
+                .env_remove("CPLT_CONFIG")
+                .output()
+                .expect("should run");
+            assert!(
+                !output.status.success(),
+                "preset={preset} should fail without --force"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("--force"),
+                "preset={preset} should mention --force: {stderr}"
+            );
+
+            // With --force should succeed.
+            let output2 = Command::new(binary_path())
+                .args(["config", "set", "sandbox.preset", preset, "--force"])
+                .env("HOME", fake_home.to_str().unwrap())
+                .env_remove("CPLT_CONFIG")
+                .output()
+                .expect("should run");
+            assert!(
+                output2.status.success(),
+                "preset={preset} should succeed with --force: {}",
+                String::from_utf8_lossy(&output2.stderr)
+            );
+
+            let _ = std::fs::remove_dir_all(&fake_home);
+        }
+    }
+
+    #[test]
+    fn e2e_config_set_safe_preset_no_force_needed() {
+        // strict/standard are no-op-or-safer baselines — no --force required.
+        for preset in ["strict", "standard"] {
+            let fake_home = make_config_home(&format!("set-safe-preset-{preset}"));
+
+            let output = Command::new(binary_path())
+                .args(["config", "set", "sandbox.preset", preset])
+                .env("HOME", fake_home.to_str().unwrap())
+                .env_remove("CPLT_CONFIG")
+                .output()
+                .expect("should run");
+            assert!(
+                output.status.success(),
+                "preset={preset} should not require --force: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let _ = std::fs::remove_dir_all(&fake_home);
+        }
     }
 
     #[test]
@@ -2638,11 +2756,15 @@ mod e2e_tests {
     // --- Copilot flag forwarding tests ---
 
     /// Create a fake copilot script that prints its argv (one per line) and exits.
-    fn create_fake_copilot_argv() -> PathBuf {
-        let id = FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = project_dir().join(format!(".cplt-fake-copilot-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("copilot");
+    ///
+    /// Returns a `tempfile::TempDir` (under the repo root, exec-allowed) that
+    /// auto-deletes on drop, including on panic.
+    fn create_fake_copilot_argv() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-fake-copilot-")
+            .tempdir_in(project_dir())
+            .expect("create fake copilot dir");
+        let script = dir.path().join("copilot");
         // Print each argument on its own line, prefixed with "ARG:" for easy grep
         std::fs::write(
             &script,
@@ -2661,7 +2783,7 @@ mod e2e_tests {
     fn run_fake_copilot_argv(cplt_args: &[&str]) -> (String, String) {
         let fake_dir = create_fake_copilot_argv();
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         let output = Command::new(binary_path())
             .args(["--yes", "--no-validate"])
@@ -2670,7 +2792,6 @@ mod e2e_tests {
             .env("PATH", &new_path)
             .output()
             .expect("binary should run");
-        std::fs::remove_dir_all(&fake_dir).ok();
 
         (
             String::from_utf8_lossy(&output.stdout).to_string(),
@@ -3088,13 +3209,13 @@ mod e2e_tests {
         require_sandbox!();
         let (repo, config_file) = make_trust_repo("deny-env", "[deny]\nenv = [\"VAULT_TOKEN\"]\n");
 
-        // Create fake copilot in the project dir (sandbox allows exec there)
-        let fake_dir = project_dir().join(format!(
-            ".cplt-fake-deny-env-{}",
-            FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&fake_dir).unwrap();
-        let script = fake_dir.join("copilot");
+        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // auto-cleans on drop/panic).
+        let fake_dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-fake-deny-env-")
+            .tempdir_in(project_dir())
+            .expect("create fake copilot dir");
+        let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\nenv | sort\n").unwrap();
         #[cfg(unix)]
         {
@@ -3102,7 +3223,7 @@ mod e2e_tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         let output = Command::new(binary_path())
             .args(["--yes", "--no-validate", "--", "--version"])
@@ -3120,7 +3241,6 @@ mod e2e_tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
-        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
     #[test]
@@ -3129,13 +3249,13 @@ mod e2e_tests {
         let (repo, config_file) =
             make_trust_repo("accept-flag", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in project dir (sandbox allows exec there)
-        let fake_dir = project_dir().join(format!(
-            ".cplt-fake-accept-flag-{}",
-            FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&fake_dir).unwrap();
-        let script = fake_dir.join("copilot");
+        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // auto-cleans on drop/panic).
+        let fake_dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-fake-accept-flag-")
+            .tempdir_in(project_dir())
+            .expect("create fake copilot dir");
+        let script = fake_dir.path().join("copilot");
         std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
         #[cfg(unix)]
         {
@@ -3143,7 +3263,7 @@ mod e2e_tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         // Run with flag — should succeed
         let output = Command::new(binary_path())
@@ -3177,7 +3297,6 @@ mod e2e_tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
-        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
     #[test]
@@ -3220,18 +3339,18 @@ mod e2e_tests {
         let (repo, config_file) =
             make_trust_repo("trust-locked", "[propose]\nallow_localhost_any = true\n");
 
-        // Create fake copilot in the project dir (sandbox allows exec there)
-        let fake_dir = project_dir().join(format!(
-            ".cplt-fake-trust-locked-{}",
-            FAKE_COPILOT_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&fake_dir).unwrap();
+        // Create fake copilot in a repo-root TempDir (sandbox allows exec there;
+        // auto-cleans on drop/panic).
+        let fake_dir = tempfile::Builder::new()
+            .prefix(".cplt-e2e-fake-trust-locked-")
+            .tempdir_in(project_dir())
+            .expect("create fake copilot dir");
         let cplt_binary = binary_path();
-        let script = fake_dir.join("copilot");
+        let script = fake_dir.path().join("copilot");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n# If not inside sandbox (extraction trigger), just print version\nif [ -z \"$__CPLT_WRAPPED\" ]; then echo \"1.0.0-fake\"; exit 0; fi\n# Inside sandbox: attempt trust modification (should be blocked)\nresult=$({} trust accept --all 2>&1)\nrc=$?\necho \"TRUST_OUTPUT:$result\"\necho \"EXIT:$rc\"\n",
+                "#!/bin/sh\n# If not inside sandbox (extraction trigger), just print version\nif [ -z \"$__CPLT_WRAPPED\" ]; then echo \"fake-version\"; exit 0; fi\n# Inside sandbox: attempt trust modification (should be blocked)\nresult=$({} trust accept --all 2>&1)\nrc=$?\necho \"TRUST_OUTPUT:$result\"\necho \"EXIT:$rc\"\n",
                 cplt_binary.display()
             ),
         )
@@ -3242,7 +3361,7 @@ mod e2e_tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{current_path}", fake_dir.display());
+        let new_path = format!("{}:{current_path}", fake_dir.path().display());
 
         let output = Command::new(binary_path())
             .args([
@@ -3280,7 +3399,6 @@ mod e2e_tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
-        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
     // ── cplt init e2e tests ────────────────────────────────────────
@@ -3755,6 +3873,439 @@ mod e2e_tests {
         assert!(
             combined.contains("apps/web"),
             "doctor should show workspace member: {combined}"
+        );
+    }
+
+    // ============================================================
+    // cplt exec tests
+    // ============================================================
+
+    #[test]
+    fn e2e_exec_runs_true() {
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "--", "/usr/bin/true"])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec should run");
+
+        assert!(
+            output.status.success(),
+            "cplt exec -- /usr/bin/true should exit 0.\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn e2e_exec_exit_code_pass_through() {
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "--", "/usr/bin/false"])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec should run");
+
+        assert!(
+            !output.status.success(),
+            "cplt exec -- /usr/bin/false should exit non-zero"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "exit code should be 1 (from /usr/bin/false)"
+        );
+    }
+
+    #[test]
+    fn e2e_exec_shell_c_mode() {
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "-c", "echo hello-from-exec"])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec -c should run");
+
+        assert!(
+            output.status.success(),
+            "cplt exec -c 'echo ...' should exit 0.\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("hello-from-exec"),
+            "stdout should contain echo output.\nstdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_exec_no_output_contamination() {
+        // exec must not contaminate stdout or stderr with cplt startup messages —
+        // both must be clean so it is safe to use in pipes and shell aliases.
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "--", "/usr/bin/true"])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.is_empty(),
+            "exec stdout should be clean (no banner).\nstdout: {stdout}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.is_empty(),
+            "exec stderr should be empty by default (quiet).\nstderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn e2e_exec_env_credentials_filtered() {
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "--", "/usr/bin/env"])
+            .current_dir(project_dir())
+            .env("AWS_SECRET_ACCESS_KEY", "should-be-stripped")
+            .env("DATABASE_URL", "postgres://secret")
+            .output()
+            .expect("cplt exec should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("should-be-stripped"),
+            "AWS_SECRET_ACCESS_KEY must be stripped from sandbox env.\nstdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("postgres://secret"),
+            "DATABASE_URL must be stripped from sandbox env.\nstdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_exec_no_command_errors() {
+        let output = cplt_cmd()
+            .args(["exec"])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec with no cmd should run");
+
+        assert!(
+            !output.status.success(),
+            "cplt exec with no command should exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("exec")
+                || stderr.contains("Usage")
+                || stderr.contains("CMD")
+                || stderr.contains("no command"),
+            "stderr should contain usage hint.\nstderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn e2e_exec_relative_path() {
+        require_sandbox!();
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = project_dir();
+        let script = dir.join("cplt_exec_test_script.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write test script");
+        let mut perms = fs::metadata(&script).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod script");
+
+        let output = cplt_cmd()
+            .args(["--no-validate", "exec", "--", "./cplt_exec_test_script.sh"])
+            .current_dir(&dir)
+            .output()
+            .expect("cplt exec with relative path should run");
+
+        let _ = fs::remove_file(&script);
+
+        assert!(
+            output.status.success(),
+            "cplt exec -- ./script.sh should exit 0.\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn e2e_exec_no_quiet_shows_summary() {
+        require_sandbox!();
+        let output = cplt_cmd()
+            .args([
+                "--no-validate",
+                "--no-quiet",
+                "--yes",
+                "exec",
+                "--",
+                "/usr/bin/true",
+            ])
+            .current_dir(project_dir())
+            .output()
+            .expect("cplt exec --no-quiet should run");
+
+        assert!(
+            output.status.success(),
+            "cplt exec --no-quiet should still succeed.\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // --no-quiet should print sandbox configuration summary
+        assert!(
+            stderr.contains("Project") || stderr.contains("project"),
+            "exec --no-quiet should print sandbox summary.\nstderr: {stderr}"
+        );
+    }
+
+    // ============================================================
+    // `cplt check` — verify & explain sandbox enforcement (#142)
+    // ============================================================
+
+    /// A fresh, safe project directory for `check` (temp dirs are not rejected
+    /// as "too broad" the way /tmp itself is).
+    fn check_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A .git marker makes it a proper project root.
+        std::fs::create_dir_all(dir.path().join(".git")).ok();
+        dir
+    }
+
+    #[test]
+    fn e2e_check_battery_enforcing() {
+        require_sandbox!();
+        let proj = check_project();
+        // check is a diagnostic and must not require an installed agent in CI.
+        // Pin the always-available shell profile so the test is deterministic.
+        let output = cplt_cmd()
+            .args(["--agent", "shell"])
+            .arg("--project-dir")
+            .arg(proj.path())
+            .arg("check")
+            .output()
+            .expect("cplt check should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "battery should be enforcing (exit 0).\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        // A working sandbox: project ALLOWED, credentials/home/exec BLOCKED.
+        assert!(stdout.contains("ENFORCING"), "verdict:\n{stdout}");
+        assert!(
+            stdout.contains("ALLOWED"),
+            "should show allowed items:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("BLOCKED"),
+            "should show blocked items:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_battery_json_shape() {
+        require_sandbox!();
+        let proj = check_project();
+        let output = cplt_cmd()
+            .args(["--agent", "shell"])
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args(["check", "--json"])
+            .output()
+            .expect("cplt check --json should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "json battery exit 0.\n{stdout}");
+        // Shape assertions.
+        assert!(stdout.contains("\"enforcing\": true"), "json:\n{stdout}");
+        assert!(stdout.contains("\"verified\":"), "json:\n{stdout}");
+        assert!(stdout.contains("\"items\":"), "json:\n{stdout}");
+        assert!(
+            stdout.contains("\"decision\": \"blocked\""),
+            "json should contain a blocked decision:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"decision\": \"allowed\""),
+            "json should contain an allowed decision:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_path_protected_blocked() {
+        require_sandbox!();
+        let proj = check_project();
+        let home = std::env::var("HOME").expect("HOME");
+        let ssh = format!("{home}/.ssh");
+        let output = cplt_cmd()
+            .args(["--agent", "shell"])
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args(["check", "path", &ssh])
+            .output()
+            .expect("cplt check path should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("BLOCKED"),
+            "~/.ssh read should be blocked:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("credential"),
+            "should explain it as a credential path:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_path_project_allowed() {
+        require_sandbox!();
+        let proj = check_project();
+        let output = cplt_cmd()
+            .args(["--agent", "shell"])
+            .arg("--project-dir")
+            .arg(proj.path())
+            .arg("check")
+            .arg("path")
+            .arg(proj.path())
+            .arg("--write")
+            .output()
+            .expect("cplt check path should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "targeted check exits 0:\n{stdout}");
+        assert!(
+            stdout.matches("ALLOWED").count() >= 2,
+            "project dir read+write should both be ALLOWED:\n{stdout}"
+        );
+    }
+
+    // The net/exec explain layer is static (no kernel sandbox needed), so these
+    // run in CI regardless of sandbox-exec availability.
+
+    #[test]
+    fn e2e_check_net_metadata_blocked() {
+        let proj = check_project();
+        let output = cplt_cmd()
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args([
+                "--agent",
+                "shell",
+                "check",
+                "net",
+                "169.254.169.254",
+                "--no-connect",
+            ])
+            .output()
+            .expect("cplt check net should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("BLOCKED"),
+            "metadata IP should be blocked:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SSRF"),
+            "should explain it as an SSRF block:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_net_default_allowed() {
+        let proj = check_project();
+        let output = cplt_cmd()
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args([
+                "--agent",
+                "shell",
+                "check",
+                "net",
+                "githubcopilot.com",
+                "--no-connect",
+            ])
+            .output()
+            .expect("cplt check net should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("ALLOWED"),
+            "an allow-listed default domain should be allowed:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_net_strict_allowlist_blocks_unknown() {
+        let proj = check_project();
+        let output = cplt_cmd()
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args([
+                "--agent",
+                "shell",
+                "--preset",
+                "strict",
+                "check",
+                "net",
+                "totally-unknown.example",
+                "--no-connect",
+            ])
+            .output()
+            .expect("cplt check net should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("BLOCKED") && stdout.contains("allowlist"),
+            "strict allowlist should block an unknown domain:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_exec_docker_blocked() {
+        let proj = check_project();
+        let output = cplt_cmd()
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args(["--agent", "shell", "check", "exec", "docker", "ps"])
+            .output()
+            .expect("cplt check exec should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("BLOCKED"),
+            "docker should be gated off by default:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("--allow-docker"),
+            "should name the exact fix flag:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn e2e_check_exec_docker_allowed_with_flag() {
+        let proj = check_project();
+        let output = cplt_cmd()
+            .arg("--project-dir")
+            .arg(proj.path())
+            .args([
+                "--agent",
+                "shell",
+                "--allow-docker",
+                "check",
+                "exec",
+                "docker",
+                "ps",
+            ])
+            .output()
+            .expect("cplt check exec should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("ALLOWED"),
+            "docker should be allowed with --allow-docker:\n{stdout}"
         );
     }
 }

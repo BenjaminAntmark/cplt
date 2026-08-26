@@ -1,12 +1,109 @@
 //! Agent abstraction for different AI coding tools.
 //!
 //! cplt can sandbox multiple AI coding agents — currently GitHub Copilot CLI,
-//! OpenCode, Google Gemini CLI, Antigravity, and Pi. Each agent has different binary names,
-//! config directories, and runtime requirements, but shares the same core
-//! sandbox infrastructure.
+//! OpenCode, Google Gemini CLI, Antigravity, Pi, and Claude Code. Each agent has
+//! different binary names, config directories, and runtime requirements, but
+//! shares the same core sandbox infrastructure.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+// ── Per-agent default allowlists ─────────────────────────────────────────────
+//
+// These lists are the fail-closed egress allowlist each agent gets under
+// `--default-allowlist` / `proxy.default_allowlist`. They should be captured
+// EMPIRICALLY, not guessed: run the agent under discovery mode and paste the
+// observed set. See the "Verifying / generating an agent's domain allowlist"
+// section in docs/proxy.md for the workflow:
+//
+//     cplt --agent <X> --observe-domains -- <do a representative task>
+//
+// Convention: when you add or refresh an agent's list, record its PROVENANCE in
+// a comment on the const — which agent + version and the date the domains were
+// observed — so a reviewer can tell whether the list is current, e.g.:
+//     // Observed with copilot 0.24.1 on 2026-01-15 via `--observe-domains`.
+// The existing lists below predate this convention and carry NO verified
+// provenance yet; do not fabricate one — capture it the next time each is run.
+
+/// Package registries that virtually every coding agent needs to fetch
+/// dependencies (npm, Yarn, Maven, Gradle, crates.io, PyPI). This is the
+/// shared base for every agent's built-in allowlist so that, when fail-closed
+/// networking is opted into, a normal `npm/pip/cargo install` still works.
+///
+/// Entries are bare registrable domains: the proxy's `is_domain_match` does
+/// exact-or-subdomain matching, so `crates.io` also covers `static.crates.io`
+/// (both are listed explicitly for clarity, matching issue #52).
+const PACKAGE_REGISTRY_DOMAINS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "repo.maven.apache.org",
+    "plugins.gradle.org",
+    "crates.io",
+    "static.crates.io",
+    "pypi.org",
+    "files.pythonhosted.org",
+];
+
+/// GitHub Copilot infrastructure domains (issue #52). These are the endpoints
+/// the Copilot CLI itself talks to for auth, model access, and telemetry.
+///
+/// The list uses BARE domains, not `*.wildcard` syntax: the proxy allowlist
+/// matcher (`crate::proxy::is_domain_match`) treats each entry as an
+/// exact-or-subdomain match, so `githubcopilot.com` already covers
+/// `api.githubcopilot.com`, `proxy.githubcopilot.com`, etc. — the same effect
+/// the issue's `*.githubcopilot.com` intends — and `actions.githubusercontent.com`
+/// covers `*.actions.githubusercontent.com`. Do not add a leading `*.`; the
+/// matcher does not interpret glob syntax.
+const COPILOT_INFRA_DOMAINS: &[&str] = &[
+    "githubcopilot.com",
+    "api.github.com",
+    "github.com",
+    "copilot-proxy.githubusercontent.com",
+    "actions.githubusercontent.com",
+    "default.exp2.cds.s9ch.io",
+];
+
+/// Google AI infrastructure shared by the Gemini CLI and Antigravity (both are
+/// Google products; Antigravity stores its config under `~/.gemini`). Covers
+/// the Gemini API, the Code Assist backend, and Google OAuth for login.
+///
+/// BARE domains, matched exact-or-subdomain by `crate::proxy::is_domain_match`.
+/// Do not add a leading `*.`; the matcher does not interpret glob syntax.
+///
+/// Google Gemini API + Code Assist backend + Google OAuth. High confidence.
+const GOOGLE_AI_DOMAINS: &[&str] = &[
+    "generativelanguage.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "accounts.google.com",
+];
+
+/// Antigravity's own endpoint, used in addition to `GOOGLE_AI_DOMAINS`.
+/// Antigravity lives at antigravity.google.
+///
+/// BARE domain — see `COPILOT_INFRA_DOMAINS` for the no-glob convention.
+const ANTIGRAVITY_DOMAINS: &[&str] = &["antigravity.google"];
+
+/// Anthropic infrastructure for Claude Code: the API, the console/login site,
+/// and feature-flag telemetry.
+///
+/// BARE domains, matched exact-or-subdomain — see `COPILOT_INFRA_DOMAINS`.
+///
+/// Anthropic API + console/login + feature-flag telemetry. High confidence.
+const ANTHROPIC_DOMAINS: &[&str] = &[
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "claude.ai",
+    "statsig.anthropic.com",
+];
+
+/// OpenCode's OWN infrastructure only. OpenCode is provider-agnostic: it routes
+/// model traffic to a user-configured provider (Anthropic/OpenAI/Google/…), so
+/// enabling `default_allowlist` for OpenCode requires adding that provider's
+/// domain via `allowed_domains`. Only OpenCode's own infra is listed here.
+///
+/// BARE domains, matched exact-or-subdomain — see `COPILOT_INFRA_DOMAINS`.
+const OPENCODE_DOMAINS: &[&str] = &["opencode.ai", "models.dev"];
 
 /// Supported AI coding agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +119,8 @@ pub enum Agent {
     Antigravity,
     /// Pi coding agent (https://github.com/earendil-works/pi).
     Pi,
+    /// Claude Code (Anthropic's `claude` CLI).
+    Claude,
     /// Plain sandboxed shell — no AI agent, just a secure shell session.
     Shell,
 }
@@ -35,6 +134,7 @@ impl Agent {
             Agent::Gemini => "gemini",
             Agent::Antigravity => "antigravity",
             Agent::Pi => "pi",
+            Agent::Claude => "claude",
             Agent::Shell => "shell",
         }
     }
@@ -47,6 +147,7 @@ impl Agent {
             Agent::Gemini => "Gemini",
             Agent::Antigravity => "Antigravity",
             Agent::Pi => "Pi",
+            Agent::Claude => "Claude Code",
             Agent::Shell => "Shell",
         }
     }
@@ -63,21 +164,172 @@ impl Agent {
     pub fn extra_args(&self) -> &'static [&'static str] {
         match self {
             Agent::Copilot => &["--no-auto-update"],
-            Agent::OpenCode | Agent::Gemini | Agent::Antigravity | Agent::Pi | Agent::Shell => &[],
+            Agent::OpenCode
+            | Agent::Gemini
+            | Agent::Antigravity
+            | Agent::Pi
+            | Agent::Claude
+            | Agent::Shell => &[],
         }
+    }
+
+    /// Translate cplt's session-management convenience flags into this agent's
+    /// native CLI flags.
+    ///
+    /// cplt exposes `--resume`, `--continue`, `--remote`, and `--name` for
+    /// convenience. Each agent spells these differently (or not at all):
+    /// - Copilot: `--resume[=ID]`, `--continue`, `--remote`, `--name NAME`
+    /// - OpenCode: `--continue`, `--session ID` (no remote/name)
+    /// - Antigravity (`agy`): `--continue`, `--conversation ID` (no remote/name)
+    ///
+    /// Flags an agent doesn't support are silently dropped (documented in the
+    /// CLI help as "ignored for other agents"). A bare `--resume` (interactive
+    /// session picker) maps to "continue last session" for agents that lack an
+    /// interactive picker, which is the closest equivalent.
+    pub fn session_args(
+        &self,
+        resume: Option<&str>,
+        continue_session: bool,
+        session_name: Option<&str>,
+        remote: bool,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        match self {
+            Agent::Copilot => {
+                if remote {
+                    args.push("--remote".to_string());
+                }
+                if let Some(session) = resume {
+                    if session.is_empty() {
+                        args.push("--resume".to_string());
+                    } else {
+                        args.push(format!("--resume={session}"));
+                    }
+                }
+                if continue_session {
+                    args.push("--continue".to_string());
+                }
+                if let Some(name) = session_name {
+                    args.push("--name".to_string());
+                    args.push(name.to_string());
+                }
+            }
+            Agent::OpenCode => {
+                // opencode: -c/--continue continues the last session;
+                // -s/--session <id> resumes a specific session by id.
+                if continue_session {
+                    args.push("--continue".to_string());
+                }
+                if let Some(session) = resume {
+                    if session.is_empty() {
+                        args.push("--continue".to_string());
+                    } else {
+                        args.push("--session".to_string());
+                        args.push(session.to_string());
+                    }
+                }
+                // --remote and --name have no opencode equivalent; dropped.
+            }
+            Agent::Antigravity => {
+                // agy: --continue continues the most recent conversation;
+                // --conversation <id> resumes a specific conversation by id.
+                if continue_session {
+                    args.push("--continue".to_string());
+                }
+                if let Some(session) = resume {
+                    if session.is_empty() {
+                        args.push("--continue".to_string());
+                    } else {
+                        args.push("--conversation".to_string());
+                        args.push(session.to_string());
+                    }
+                }
+                // --remote and --name have no agy equivalent; dropped.
+            }
+            Agent::Claude => {
+                // claude: -c/--continue continues the most recent session;
+                // -r/--resume [id] resumes a session. Bare --resume opens an
+                // interactive picker, so it maps directly (unlike opencode/agy).
+                if continue_session {
+                    args.push("--continue".to_string());
+                }
+                if let Some(session) = resume {
+                    args.push("--resume".to_string());
+                    if !session.is_empty() {
+                        args.push(session.to_string());
+                    }
+                }
+                // --remote and --name have no claude equivalent; dropped.
+            }
+            // Gemini still receives auto-resume handling in main.rs; Pi and Shell
+            // have no recognized session flags. None get explicit translation here.
+            Agent::Gemini | Agent::Pi | Agent::Shell => {}
+        }
+        args
     }
 
     /// Whether this agent needs macOS Keychain access for auth tokens.
     /// Copilot stores GitHub auth tokens in the Keychain.
     /// Gemini uses Keychain for extension integrity verification.
+    /// Claude Code stores its OAuth token in the login Keychain on macOS
+    /// ("Claude Code-credentials"); on Linux it uses ~/.claude/.credentials.json.
     /// OpenCode uses API keys from env vars or config files.
     pub fn needs_keychain(&self) -> bool {
-        matches!(self, Agent::Copilot | Agent::Gemini | Agent::Antigravity)
+        matches!(
+            self,
+            Agent::Copilot | Agent::Gemini | Agent::Antigravity | Agent::Claude
+        )
     }
 
     /// Whether this agent needs access to ~/.copilot directory.
     pub fn needs_copilot_dir(&self) -> bool {
         matches!(self, Agent::Copilot)
+    }
+
+    /// The agent's built-in default domain allowlist — the set of domains the
+    /// agent legitimately needs to reach.
+    ///
+    /// This is the fail-closed base for `proxy.default_allowlist` (issue #52):
+    /// when that opt-in is enabled, the proxy permits ONLY these domains (merged
+    /// with any user-configured `allowed_domains`) and blocks everything else,
+    /// so a compromised agent cannot exfiltrate to an arbitrary HTTPS endpoint.
+    ///
+    /// Every agent gets the shared package-registry base. On top of that, each
+    /// agent with documented infrastructure gets its own endpoints: Copilot the
+    /// GitHub Copilot infra (#52), Gemini/Antigravity the Google AI infra
+    /// (Antigravity additionally its own domain), Claude the Anthropic infra,
+    /// and OpenCode only its own infra (see below). Entries are bare domains
+    /// matched by `crate::proxy::is_domain_match` (exact or subdomain).
+    ///
+    /// NOTE: this is opt-in and does NOT change the default behaviour. Two gaps
+    /// remain where enabling `default_allowlist` today still needs the user to
+    /// add domains via `allowed_domains`:
+    ///   - OpenCode is provider-agnostic: its model traffic goes to a
+    ///     user-configured provider (Anthropic/OpenAI/Google/…), which is NOT
+    ///     included here — only OpenCode's own infra is.
+    ///   - Pi's infrastructure endpoints are not yet documented here.
+    ///
+    /// These are best-effort defaults for an opt-in feature: blocked domains are
+    /// logged (BLOCKED-ALLOWLIST) so users can add any that are missing.
+    pub fn default_allowed_domains(&self) -> Vec<&'static str> {
+        // Per-agent infrastructure endpoints, layered on top of the shared
+        // package-registry base below. Pi and Shell get the base only: Pi's
+        // endpoints are not yet documented (contributions welcome), and Shell
+        // is not an AI agent so it has no model/auth traffic of its own.
+        let infra: &[&[&str]] = match self {
+            Agent::Copilot => &[COPILOT_INFRA_DOMAINS],
+            Agent::Gemini => &[GOOGLE_AI_DOMAINS],
+            Agent::Antigravity => &[GOOGLE_AI_DOMAINS, ANTIGRAVITY_DOMAINS],
+            Agent::Claude => &[ANTHROPIC_DOMAINS],
+            Agent::OpenCode => &[OPENCODE_DOMAINS],
+            Agent::Pi | Agent::Shell => &[],
+        };
+        let mut domains: Vec<&'static str> = Vec::new();
+        for slice in infra {
+            domains.extend_from_slice(slice);
+        }
+        domains.extend_from_slice(PACKAGE_REGISTRY_DOMAINS);
+        domains
     }
 
     /// Config directories under $HOME that need read/write access.
@@ -229,11 +481,12 @@ impl Agent {
                 ]
             }
             Agent::Pi => {
-                // ~/.pi/agent stores settings, auth, sessions, themes
+                // ~/.pi/agent/ stores all global data: settings.json, trust.json,
+                // sessions/, npm/ packages. Per https://pi.dev/docs/latest/settings
                 // ~/.pi/agent/bin contains managed tool binaries (fd, rg)
                 vec![
                     AgentDir {
-                        path: home.join(".pi"),
+                        path: home.join(".pi/agent"),
                         write: true,
                         map_exec: false,
                         process_exec: false,
@@ -245,6 +498,45 @@ impl Agent {
                         map_exec: false,
                         // Pi installs managed binaries here (fd, rg)
                         process_exec: true,
+                        write_files: vec![],
+                    },
+                ]
+            }
+            Agent::Claude => {
+                // CLAUDE_CONFIG_DIR relocates BOTH the data dir and .claude.json
+                // under a single root, so granting that subtree covers everything.
+                // Must stay in sync with ENV_ALLOWLIST (the var has to reach the
+                // child for it to use the same dir we grant). Mirrors OpenCode XDG.
+                let custom_dir = std::env::var("CLAUDE_CONFIG_DIR")
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                if let Some(dir) = custom_dir {
+                    return vec![AgentDir {
+                        path: PathBuf::from(dir),
+                        write: true,
+                        map_exec: false,
+                        process_exec: false,
+                        write_files: vec![],
+                    }];
+                }
+                // Default layout: ~/.claude holds sessions, projects, history,
+                // settings, and the OAuth token (.credentials.json on Linux).
+                // ~/.claude.json is the top-level config (projects, MCP servers,
+                // account) — a single file at home root, granted via a file path
+                // (Seatbelt subpath / Landlock PathBeneath both match a file).
+                vec![
+                    AgentDir {
+                        path: home.join(".claude"),
+                        write: true,
+                        map_exec: false,
+                        process_exec: false,
+                        write_files: vec![],
+                    },
+                    AgentDir {
+                        path: home.join(".claude.json"),
+                        write: true,
+                        map_exec: false,
+                        process_exec: false,
                         write_files: vec![],
                     },
                 ]
@@ -263,24 +555,79 @@ impl Agent {
             Agent::Copilot => &[],
             // OpenCode third-party provider API keys — user must opt in.
             // Copilot provider uses device flow + auth.json, no env var needed.
+            // Source of truth: https://opencode.ai/docs/providers/
             Agent::OpenCode => &[
+                // Anthropic
                 "ANTHROPIC_API_KEY",
+                // OpenAI + Azure OpenAI
                 "OPENAI_API_KEY",
+                "AZURE_OPENAI_API_KEY",
+                // AWS Bedrock (bearer token auth — SigV4 via AWS_ACCESS_KEY_ID requires --pass-env per-var)
+                "AWS_BEARER_TOKEN_BEDROCK",
+                // Google
                 "GEMINI_API_KEY",
-                "OPENROUTER_API_KEY",
+                // Popular API providers
+                "XAI_API_KEY",
+                "MISTRAL_API_KEY",
+                "DEEPSEEK_API_KEY",
                 "GROQ_API_KEY",
+                "CEREBRAS_API_KEY",
+                "NVIDIA_API_KEY",
+                "OPENROUTER_API_KEY",
+                "TOGETHER_API_KEY",
+                "FIREWORKS_API_KEY",
+                "CLOUDFLARE_API_TOKEN",
+                "GITLAB_TOKEN",
             ],
             // Gemini uses Google OAuth by default (browser flow, stored in ~/.gemini/).
             // API key or Vertex AI project are alternatives.
             Agent::Gemini => &["GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"],
             // Antigravity uses Google OAuth with keychain/session storage.
             Agent::Antigravity => &[],
-            // Pi supports multiple LLM providers via API keys.
+            // Pi supports many LLM providers via API keys.
+            // Source of truth: https://github.com/earendil-works/pi/blob/main/packages/ai/src/env-api-keys.ts
             Agent::Pi => &[
+                // Anthropic (classic key + OAuth token)
                 "ANTHROPIC_API_KEY",
+                "ANTHROPIC_OAUTH_TOKEN",
+                // OpenAI + Azure OpenAI
                 "OPENAI_API_KEY",
+                "AZURE_OPENAI_API_KEY",
+                // AWS Bedrock (bearer token auth — SigV4 via AWS_ACCESS_KEY_ID requires --pass-env per-var)
+                "AWS_BEARER_TOKEN_BEDROCK",
+                // Google
                 "GEMINI_API_KEY",
+                // Popular API providers
+                "XAI_API_KEY",
+                "MISTRAL_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "GROQ_API_KEY",
+                "CEREBRAS_API_KEY",
+                "NVIDIA_API_KEY",
                 "OPENROUTER_API_KEY",
+                "TOGETHER_API_KEY",
+                "FIREWORKS_API_KEY",
+                "HF_TOKEN",
+                "CLOUDFLARE_API_KEY",
+                "OPENCODE_API_KEY",
+            ],
+            // Claude Code authenticates via the OAuth token in ~/.claude
+            // (or macOS Keychain) by default — no env var needed for the
+            // subscription flow. These are for API-key / enterprise routing.
+            Agent::Claude => &[
+                // Anthropic API direct
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                // Long-lived OAuth token from `claude setup-token`
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                // Amazon Bedrock routing
+                "CLAUDE_CODE_USE_BEDROCK",
+                "AWS_BEARER_TOKEN_BEDROCK",
+                // Google Vertex AI routing
+                "CLAUDE_CODE_USE_VERTEX",
+                "ANTHROPIC_VERTEX_PROJECT_ID",
+                "GOOGLE_CLOUD_PROJECT",
             ],
             Agent::Shell => &[],
         }
@@ -380,6 +727,10 @@ impl Agent {
                 "Install Antigravity CLI: see https://antigravity.google/docs/cli-getting-started"
             }
             Agent::Pi => "Install Pi: npm i -g @earendil-works/pi-coding-agent",
+            Agent::Claude => {
+                "Install Claude Code: npm i -g @anthropic-ai/claude-code, \
+                 or see https://docs.anthropic.com/en/docs/claude-code"
+            }
             Agent::Shell => unreachable!("Shell is resolved via $SHELL above"),
         };
 
@@ -392,6 +743,8 @@ impl Agent {
     /// Auto-detect which agent to use based on what's available in PATH.
     /// Returns Copilot if found (backward compat), else OpenCode, else Gemini,
     /// else Antigravity.
+    /// Pi and Claude are explicit-only (`--agent pi` / `--agent claude`) and are
+    /// never auto-detected, to avoid silently changing the default for existing users.
     /// Returns None if none are found.
     pub fn auto_detect() -> Option<Agent> {
         let path_var = std::env::var("PATH").unwrap_or_default();
@@ -475,9 +828,10 @@ impl FromStr for Agent {
             "gemini" | "gem" => Ok(Agent::Gemini),
             "antigravity" | "agy" | "agi" => Ok(Agent::Antigravity),
             "pi" => Ok(Agent::Pi),
+            "claude" | "cc" | "claude-code" => Ok(Agent::Claude),
             "shell" | "sh" | "bash" | "zsh" => Ok(Agent::Shell),
             _ => Err(format!(
-                "Unknown agent '{s}'. Supported: copilot, opencode, gemini, antigravity, pi, shell"
+                "Unknown agent '{s}'. Supported: copilot, opencode, gemini, antigravity, pi, claude, shell"
             )),
         }
     }
@@ -493,6 +847,28 @@ pub struct AgentDir {
     /// Specific files within this dir that get file-write* (literal) access
     /// even when `write` is false. Paths are relative to `self.path`.
     pub write_files: Vec<&'static str>,
+}
+
+/// Resolve each agent dir to its real path, in place.
+///
+/// Both backends match on the *resolved* path — Seatbelt resolves symlinks
+/// before matching a `subpath` rule, and Landlock rules attach to the inode —
+/// so a rule emitted for a symlinked config dir never matches. Dotfile managers
+/// symlink these constantly (`~/.config/opencode -> ~/dotfiles/opencode`), and
+/// the result is a hard startup crash: the agent cannot read its own config,
+/// and it fails before initializing its logger, so the log the TUI points the
+/// user at stays empty (#171).
+///
+/// User-supplied `allow.read`/`allow.write` paths already canonicalize; this
+/// brings the built-in agent dirs in line. Paths that cannot be resolved (a dir
+/// the caller has not created yet, a dangling link) are left as-is so the
+/// caller still emits a rule for the literal path rather than dropping it.
+pub fn canonicalize_agent_dirs(dirs: &mut [AgentDir]) {
+    for dir in dirs {
+        if let Ok(resolved) = std::fs::canonicalize(&dir.path) {
+            dir.path = resolved;
+        }
+    }
 }
 
 /// Check if a copilot binary is a VS Code/Cursor/editor shim script.
@@ -604,6 +980,59 @@ impl std::fmt::Display for Agent {
 mod tests {
     use super::*;
 
+    fn agent_dir(path: PathBuf) -> AgentDir {
+        AgentDir {
+            path,
+            write: true,
+            map_exec: false,
+            process_exec: false,
+            write_files: vec![],
+        }
+    }
+
+    /// Dotfile managers routinely symlink `~/.config/<agent>` elsewhere. Both
+    /// sandbox backends match on the resolved path, so emitting a rule for the
+    /// link is a silent no-op and the agent cannot read its own config (#171).
+    #[test]
+    #[cfg(unix)]
+    fn canonicalize_agent_dirs_resolves_symlinked_config_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("dotfiles-opencode");
+        std::fs::create_dir(&real).expect("create real dir");
+        let link = tmp.path().join("config-opencode");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut dirs = vec![agent_dir(link)];
+        canonicalize_agent_dirs(&mut dirs);
+
+        assert_eq!(
+            dirs[0].path,
+            real.canonicalize().expect("canonicalize real dir"),
+            "a symlinked agent dir must be emitted as its resolved target"
+        );
+    }
+
+    /// A dir that does not resolve (never created, or a dangling link) keeps
+    /// its literal path — dropping it would silently remove the grant instead.
+    #[test]
+    fn canonicalize_agent_dirs_keeps_unresolvable_paths() {
+        let missing = PathBuf::from("/definitely/not/a/real/path/cplt-xyzzy");
+        let mut dirs = vec![agent_dir(missing.clone())];
+        canonicalize_agent_dirs(&mut dirs);
+        assert_eq!(dirs[0].path, missing);
+    }
+
+    /// Non-symlinked dirs must survive untouched apart from `..`/`.` cleanup.
+    #[test]
+    fn canonicalize_agent_dirs_leaves_real_dirs_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("plain");
+        std::fs::create_dir(&real).expect("create");
+        let mut dirs = vec![agent_dir(real.clone())];
+        canonicalize_agent_dirs(&mut dirs);
+        assert_eq!(dirs[0].path, real.canonicalize().expect("canonicalize"));
+    }
+
     #[test]
     fn parse_agent_names() {
         assert_eq!(Agent::from_str("copilot").unwrap(), Agent::Copilot);
@@ -653,6 +1082,113 @@ mod tests {
         assert!(Agent::OpenCode.extra_args().is_empty());
         assert!(Agent::Gemini.extra_args().is_empty());
         assert!(Agent::Antigravity.extra_args().is_empty());
+    }
+
+    #[test]
+    fn session_args_copilot() {
+        assert_eq!(
+            Agent::Copilot.session_args(Some(""), false, None, false),
+            vec!["--resume"]
+        );
+        assert_eq!(
+            Agent::Copilot.session_args(Some("task1"), false, None, false),
+            vec!["--resume=task1"]
+        );
+        assert_eq!(
+            Agent::Copilot.session_args(None, true, None, false),
+            vec!["--continue"]
+        );
+        assert_eq!(
+            Agent::Copilot.session_args(None, false, Some("my-task"), true),
+            vec!["--remote", "--name", "my-task"]
+        );
+    }
+
+    #[test]
+    fn session_args_opencode() {
+        // --continue maps to opencode's --continue.
+        assert_eq!(
+            Agent::OpenCode.session_args(None, true, None, false),
+            vec!["--continue"]
+        );
+        // --resume=ID maps to opencode's --session ID.
+        assert_eq!(
+            Agent::OpenCode.session_args(Some("abc123"), false, None, false),
+            vec!["--session", "abc123"]
+        );
+        // Bare --resume (no picker in opencode) maps to --continue.
+        assert_eq!(
+            Agent::OpenCode.session_args(Some(""), false, None, false),
+            vec!["--continue"]
+        );
+        // --remote and --name are dropped (no opencode equivalent).
+        assert!(
+            Agent::OpenCode
+                .session_args(None, false, Some("x"), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn session_args_antigravity() {
+        // --continue maps to agy's --continue.
+        assert_eq!(
+            Agent::Antigravity.session_args(None, true, None, false),
+            vec!["--continue"]
+        );
+        // --resume=ID maps to agy's --conversation ID.
+        assert_eq!(
+            Agent::Antigravity.session_args(Some("conv42"), false, None, false),
+            vec!["--conversation", "conv42"]
+        );
+        // Bare --resume maps to --continue.
+        assert_eq!(
+            Agent::Antigravity.session_args(Some(""), false, None, false),
+            vec!["--continue"]
+        );
+        // --remote and --name are dropped (no agy equivalent).
+        assert!(
+            Agent::Antigravity
+                .session_args(None, false, Some("x"), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn session_args_claude() {
+        // --continue maps to claude's --continue.
+        assert_eq!(
+            Agent::Claude.session_args(None, true, None, false),
+            vec!["--continue"]
+        );
+        // --resume=ID maps to claude's --resume ID.
+        assert_eq!(
+            Agent::Claude.session_args(Some("sess99"), false, None, false),
+            vec!["--resume", "sess99"]
+        );
+        // Bare --resume maps to --resume (interactive picker).
+        assert_eq!(
+            Agent::Claude.session_args(Some(""), false, None, false),
+            vec!["--resume"]
+        );
+        // --remote and --name are dropped (no claude equivalent).
+        assert!(
+            Agent::Claude
+                .session_args(None, false, Some("x"), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn session_args_unsupported_agents_drop_all() {
+        for agent in [Agent::Gemini, Agent::Pi, Agent::Shell] {
+            assert!(
+                agent
+                    .session_args(Some("id"), true, Some("name"), true)
+                    .is_empty(),
+                "{agent:?} should not translate any session flags"
+            );
+        }
     }
 
     #[test]
@@ -760,6 +1296,13 @@ mod tests {
         let hints = Agent::OpenCode.auth_env_hint();
         assert!(hints.contains(&"ANTHROPIC_API_KEY"));
         assert!(hints.contains(&"OPENAI_API_KEY"));
+        assert!(hints.contains(&"AWS_BEARER_TOKEN_BEDROCK"));
+        assert!(hints.contains(&"XAI_API_KEY"));
+        assert!(hints.contains(&"MISTRAL_API_KEY"));
+        assert!(hints.contains(&"DEEPSEEK_API_KEY"));
+        assert!(hints.contains(&"GROQ_API_KEY"));
+        assert!(hints.contains(&"CLOUDFLARE_API_TOKEN"));
+        assert!(hints.contains(&"GITLAB_TOKEN"));
     }
 
     #[test]
@@ -822,12 +1365,12 @@ mod tests {
     fn pi_config_dirs() {
         let home = Path::new("/Users/test");
         let dirs = Agent::Pi.config_dirs(home);
-        assert_eq!(dirs.len(), 2, "should have ~/.pi and ~/.pi/agent/bin");
-        // Main dir is writable
-        assert_eq!(dirs[0].path, home.join(".pi"));
+        assert_eq!(dirs.len(), 2, "should have ~/.pi/agent and ~/.pi/agent/bin");
+        // Main dir: ~/.pi/agent — all global data (settings, sessions, trust, npm)
+        assert_eq!(dirs[0].path, home.join(".pi/agent"));
         assert!(dirs[0].write);
         assert!(!dirs[0].process_exec);
-        // Bin dir has process_exec for managed binaries
+        // Bin dir has process_exec for managed binaries (fd, rg)
         assert_eq!(dirs[1].path, home.join(".pi/agent/bin"));
         assert!(!dirs[1].write);
         assert!(dirs[1].process_exec);
@@ -837,8 +1380,15 @@ mod tests {
     fn pi_auth_env_hints() {
         let hints = Agent::Pi.auth_env_hint();
         assert!(hints.contains(&"ANTHROPIC_API_KEY"));
+        assert!(hints.contains(&"ANTHROPIC_OAUTH_TOKEN"));
         assert!(hints.contains(&"OPENAI_API_KEY"));
+        assert!(hints.contains(&"AWS_BEARER_TOKEN_BEDROCK"));
         assert!(hints.contains(&"GEMINI_API_KEY"));
+        assert!(hints.contains(&"XAI_API_KEY"));
+        assert!(hints.contains(&"MISTRAL_API_KEY"));
+        assert!(hints.contains(&"DEEPSEEK_API_KEY"));
+        assert!(hints.contains(&"GROQ_API_KEY"));
+        assert!(hints.contains(&"HF_TOKEN"));
         assert!(hints.contains(&"OPENROUTER_API_KEY"));
     }
 
@@ -850,6 +1400,267 @@ mod tests {
             "error should mention antigravity: {err}"
         );
         assert!(err.contains("pi"), "error should mention pi: {err}");
+        assert!(err.contains("claude"), "error should mention claude: {err}");
+    }
+
+    #[test]
+    fn parse_claude_agent() {
+        assert_eq!(Agent::from_str("claude").unwrap(), Agent::Claude);
+        assert_eq!(Agent::from_str("Claude").unwrap(), Agent::Claude);
+        assert_eq!(Agent::from_str("cc").unwrap(), Agent::Claude);
+        assert_eq!(Agent::from_str("claude-code").unwrap(), Agent::Claude);
+    }
+
+    #[test]
+    fn claude_binary_name() {
+        assert_eq!(Agent::Claude.binary_name(), "claude");
+    }
+
+    #[test]
+    fn claude_display_name() {
+        assert_eq!(format!("{}", Agent::Claude), "Claude Code");
+    }
+
+    #[test]
+    fn claude_no_sea_extraction() {
+        assert!(!Agent::Claude.needs_sea_extraction());
+    }
+
+    #[test]
+    fn claude_no_extra_args() {
+        assert!(Agent::Claude.extra_args().is_empty());
+    }
+
+    #[test]
+    fn claude_needs_keychain() {
+        // macOS stores the Claude Code OAuth token in the login Keychain
+        assert!(Agent::Claude.needs_keychain());
+    }
+
+    #[test]
+    fn claude_no_copilot_dir() {
+        assert!(!Agent::Claude.needs_copilot_dir());
+    }
+
+    #[test]
+    fn claude_config_dirs() {
+        temp_env::with_var_unset("CLAUDE_CONFIG_DIR", || {
+            let home = Path::new("/Users/test");
+            let dirs = Agent::Claude.config_dirs(home);
+            assert_eq!(dirs.len(), 2, "should have ~/.claude and ~/.claude.json");
+            assert_eq!(dirs[0].path, home.join(".claude"));
+            assert!(dirs[0].write, "~/.claude should be writable");
+            assert!(!dirs[0].process_exec && !dirs[0].map_exec);
+            assert_eq!(dirs[1].path, home.join(".claude.json"));
+            assert!(dirs[1].write, "~/.claude.json should be writable");
+        });
+    }
+
+    #[test]
+    fn claude_config_dir_override() {
+        temp_env::with_var("CLAUDE_CONFIG_DIR", Some("/custom/claude"), || {
+            let home = Path::new("/Users/test");
+            let dirs = Agent::Claude.config_dirs(home);
+            assert_eq!(
+                dirs.len(),
+                1,
+                "override collapses to the single custom root"
+            );
+            assert_eq!(dirs[0].path, PathBuf::from("/custom/claude"));
+            assert!(dirs[0].write, "custom config dir should be writable");
+            assert!(!dirs[0].process_exec && !dirs[0].map_exec);
+        });
+    }
+
+    #[test]
+    fn claude_config_dir_empty_falls_back_to_default() {
+        temp_env::with_var("CLAUDE_CONFIG_DIR", Some(""), || {
+            let home = Path::new("/Users/test");
+            let dirs = Agent::Claude.config_dirs(home);
+            assert_eq!(dirs.len(), 2, "empty override is ignored");
+            assert_eq!(dirs[0].path, home.join(".claude"));
+        });
+    }
+
+    #[test]
+    fn claude_auth_env_hints() {
+        let hints = Agent::Claude.auth_env_hint();
+        assert!(hints.contains(&"ANTHROPIC_API_KEY"));
+        assert!(hints.contains(&"ANTHROPIC_AUTH_TOKEN"));
+        assert!(hints.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(hints.contains(&"CLAUDE_CODE_USE_BEDROCK"));
+        assert!(hints.contains(&"CLAUDE_CODE_USE_VERTEX"));
+    }
+
+    #[test]
+    fn claude_not_auto_detected() {
+        // Claude is explicit-only; auto_detect must never return it.
+        // (We can't easily fake PATH here, but the detection loop has no
+        // claude branch — this guards against a regression in intent.)
+        assert_ne!(Agent::auto_detect(), Some(Agent::Claude));
+    }
+
+    #[test]
+    fn copilot_default_allowed_domains_matches_issue_52() {
+        let domains = Agent::Copilot.default_allowed_domains();
+        // 6 GitHub Copilot infra domains + 8 package registries = 14.
+        assert_eq!(domains.len(), 14, "copilot list: infra + registries");
+        // GitHub Copilot infrastructure (bare forms of the issue's wildcards).
+        for d in [
+            "githubcopilot.com",
+            "api.github.com",
+            "github.com",
+            "copilot-proxy.githubusercontent.com",
+            "actions.githubusercontent.com",
+            "default.exp2.cds.s9ch.io",
+        ] {
+            assert!(domains.contains(&d), "copilot infra must include {d}");
+        }
+        // Package registries.
+        for d in [
+            "registry.npmjs.org",
+            "registry.yarnpkg.com",
+            "repo.maven.apache.org",
+            "plugins.gradle.org",
+            "crates.io",
+            "static.crates.io",
+            "pypi.org",
+            "files.pythonhosted.org",
+        ] {
+            assert!(domains.contains(&d), "copilot list must include {d}");
+        }
+        // No glob syntax — the proxy matcher does exact/subdomain matching only.
+        assert!(
+            domains.iter().all(|d| !d.contains('*')),
+            "default domains must be bare (no wildcard syntax)"
+        );
+    }
+
+    #[test]
+    fn copilot_default_domains_cover_subdomains_via_matcher() {
+        // The bare `githubcopilot.com` entry must cover `*.githubcopilot.com`
+        // through the proxy's subdomain matcher — this is the contract that lets
+        // us drop the issue's `*.` prefix.
+        let domains: Vec<String> = Agent::Copilot
+            .default_allowed_domains()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(crate::proxy::is_domain_match(
+            "api.githubcopilot.com",
+            &domains
+        ));
+        assert!(crate::proxy::is_domain_match(
+            "run.actions.githubusercontent.com",
+            &domains
+        ));
+        assert!(crate::proxy::is_domain_match("github.com", &domains));
+        assert!(!crate::proxy::is_domain_match("evil.com", &domains));
+    }
+
+    #[test]
+    fn gemini_default_domains_include_google_ai_and_registry() {
+        let domains = Agent::Gemini.default_allowed_domains();
+        assert!(
+            domains.contains(&"generativelanguage.googleapis.com"),
+            "Gemini must include the Gemini API endpoint"
+        );
+        assert!(domains.contains(&"accounts.google.com"));
+        assert!(
+            domains.contains(&"registry.npmjs.org"),
+            "Gemini must include the package-registry base"
+        );
+        assert!(
+            !domains.contains(&"githubcopilot.com"),
+            "Gemini must not get Copilot infra"
+        );
+    }
+
+    #[test]
+    fn antigravity_default_domains_include_google_and_own_domain() {
+        let domains = Agent::Antigravity.default_allowed_domains();
+        // Google AI infra (shared with Gemini)...
+        assert!(domains.contains(&"generativelanguage.googleapis.com"));
+        // ...plus Antigravity's own domain.
+        assert!(
+            domains.contains(&"antigravity.google"),
+            "Antigravity must include its own domain"
+        );
+        assert!(domains.contains(&"registry.npmjs.org"));
+    }
+
+    #[test]
+    fn claude_default_domains_include_anthropic_and_registry() {
+        let domains = Agent::Claude.default_allowed_domains();
+        assert!(
+            domains.contains(&"api.anthropic.com"),
+            "Claude must include the Anthropic API endpoint"
+        );
+        assert!(domains.contains(&"claude.ai"));
+        assert!(domains.contains(&"statsig.anthropic.com"));
+        assert!(domains.contains(&"registry.npmjs.org"));
+    }
+
+    #[test]
+    fn opencode_default_domains_include_own_infra_only() {
+        let domains = Agent::OpenCode.default_allowed_domains();
+        assert!(
+            domains.contains(&"opencode.ai"),
+            "OpenCode must include its own infra"
+        );
+        assert!(domains.contains(&"models.dev"));
+        assert!(domains.contains(&"registry.npmjs.org"));
+        // OpenCode is provider-agnostic: no provider LLM domain is baked in.
+        assert!(
+            !domains.contains(&"api.anthropic.com")
+                && !domains.contains(&"generativelanguage.googleapis.com"),
+            "OpenCode must not assume a specific model provider"
+        );
+    }
+
+    #[test]
+    fn pi_and_shell_get_registry_base_only() {
+        // Pi's infra is not yet documented; Shell is not an AI agent. Both get
+        // only the shared package-registry base (8 domains).
+        for agent in [Agent::Pi, Agent::Shell] {
+            let domains = agent.default_allowed_domains();
+            assert_eq!(domains.len(), 8, "{agent:?} gets registry base only");
+            assert!(domains.contains(&"registry.npmjs.org"));
+            assert!(
+                !domains.contains(&"githubcopilot.com"),
+                "{agent:?} must not get Copilot infra"
+            );
+        }
+    }
+
+    #[test]
+    fn every_agent_default_domains_nonempty_bare_and_registry_backed() {
+        // Contract across ALL agents: non-empty, registry base present, and no
+        // glob syntax (the proxy matcher does exact/subdomain matching only).
+        for agent in [
+            Agent::Copilot,
+            Agent::OpenCode,
+            Agent::Gemini,
+            Agent::Antigravity,
+            Agent::Pi,
+            Agent::Claude,
+            Agent::Shell,
+        ] {
+            let domains = agent.default_allowed_domains();
+            assert!(!domains.is_empty(), "{agent:?} list must not be empty");
+            assert!(
+                domains.contains(&"registry.npmjs.org"),
+                "{agent:?} must include the package-registry base"
+            );
+            assert!(
+                domains.iter().all(|d| !d.starts_with("*.")),
+                "{agent:?} domains must be bare (no `*.` glob prefix)"
+            );
+            assert!(
+                domains.iter().all(|d| !d.contains('*')),
+                "{agent:?} domains must be bare (no wildcard syntax)"
+            );
+        }
     }
 
     #[test]

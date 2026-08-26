@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use super::error::ConfigError;
-use super::path::{config_path, expand_tilde, resolve_config_path};
+use super::path::{config_dir, config_path, expand_tilde, resolve_config_path};
 use super::types::{
-    CliFlags, Config, EnforcementMode, GhGuardPolicy, GitGuardPolicy, LoadedConfig, Resolved,
-    ResolvedPushRule, UnknownCommandPolicy,
+    CliFlags, Config, EnforcementMode, GhGuardPolicy, GitGuardPolicy, LoadedConfig, Preset,
+    Resolved, ResolvedPushRule, UnknownCommandPolicy,
 };
 use crate::sandbox::{HardeningCategory, validate_sbpl_path};
 use crate::ui;
@@ -35,10 +35,25 @@ impl Config {
             }
         };
 
-        let config: Config = toml::from_str(&raw).map_err(|e| ConfigError::TomlParse {
-            path: path.display().to_string(),
-            source: e,
-        })?;
+        // Forward-compatible load: unknown keys (e.g. options from a newer cplt
+        // version, or typos) are collected and warned about but do NOT fail the
+        // load. Validity is derived from the struct definitions via serde_ignored,
+        // so there is no key list to keep in sync with the config schema.
+        let (config, unknown_keys) = super::validation::deserialize_collecting_unknowns(&raw)
+            .map_err(|e| ConfigError::TomlParse {
+                path: path.display().to_string(),
+                source: e,
+            })?;
+
+        for key_path in &unknown_keys {
+            // describe_unknown_key already includes "in [section]"; append the
+            // file and the ignored note without repeating "in".
+            ui::warn(&format!(
+                "{} — ignored ({})",
+                super::validation::describe_unknown_key(key_path),
+                path.display()
+            ));
+        }
 
         Ok(Some(LoadedConfig { config, path, raw }))
     }
@@ -58,8 +73,51 @@ impl Config {
     /// Returns an error if a deny path from config cannot be resolved
     /// (security-critical: silently dropping deny rules is dangerous).
     pub fn merge(&self, cli: CliFlags) -> Result<Resolved, ConfigError> {
+        self.merge_with_no_proxy_env(cli, no_proxy_env_value())
+    }
+
+    /// Same as [`merge`](Self::merge) but with the ambient `NO_PROXY`/`no_proxy`
+    /// value injected explicitly rather than read from the process environment.
+    ///
+    /// `merge` is the normal entry point (it reads the real environment); this
+    /// variant exists so tests can exercise the NO_PROXY-merge path
+    /// deterministically without mutating process-global env — which is UB under
+    /// concurrent test threads (edition 2024) and would clobber a developer's
+    /// real setting. Pass `None` for "no ambient NO_PROXY".
+    pub fn merge_with_no_proxy_env(
+        &self,
+        cli: CliFlags,
+        no_proxy_env: Option<String>,
+    ) -> Result<Resolved, ConfigError> {
+        // Policy preset: sets a BASELINE spanning two axes — the five sandbox
+        // toggles below AND the three safety features (gh_guard, git_guard,
+        // proxy.forced). Precedence for the preset itself: CLI (--preset) wins
+        // over config ([sandbox] preset). The baseline it implies is the
+        // *lowest* layer for each field — explicit individual CLI flags and
+        // config values still override it (see each
+        // `*.to_option().or(config).unwrap_or(baseline)` for toggles and the
+        // `.resolve(config.or(...).unwrap_or(baseline))` for the guards/proxy).
+        let preset = cli.preset.or(self.sandbox.preset);
+        // No preset == "standard" == cplt's hardcoded defaults (all five
+        // toggles off, no guards, no forced proxy). Only `strict` turns the
+        // safety features on.
+        let baseline = preset.unwrap_or(Preset::Standard).baseline();
+
         // Proxy: FeatureToggle resolves --with-proxy/--no-proxy against config default (true).
         let with_proxy = cli.proxy.resolve(self.proxy.enabled.unwrap_or(true));
+
+        // Proxy-forced: FeatureToggle resolves --proxy-forced/--no-proxy-forced,
+        // then the explicit config value, then the preset baseline (false unless
+        // `strict`). Precedence: CLI flag > config > preset > default(off) —
+        // mirrors the toggle pattern, with the preset threaded in as the lowest
+        // layer. When true, the proxy is mandatory and kernel egress is locked
+        // to the proxy port (#53). Orchestration in main.rs enforces proxy-on +
+        // fail-closed; the conflict with an explicitly disabled proxy is
+        // reported there (so `--preset strict` with proxy.enabled=false fails
+        // closed rather than silently).
+        let proxy_forced = cli
+            .proxy_forced
+            .resolve(self.proxy.forced.unwrap_or(baseline.proxy_forced));
 
         // Port: CLI (if provided) > config > 0 (OS-assigned ephemeral port)
         let proxy_port = cli.proxy_port.or(self.proxy.port).unwrap_or(0);
@@ -74,6 +132,27 @@ impl Config {
             .allowed_domains
             .or_else(|| self.proxy.allowed_domains.as_ref().map(|s| expand_tilde(s)));
 
+        // Fail-closed networking opt-in (#52). `cli.default_allowlist` is a
+        // FeatureToggle where `--default-allowlist` is the ON side and
+        // `--allow-all-domains` is the OFF side (off wins), resolved against the
+        // explicit `proxy.default_allowlist` config, then the preset baseline
+        // (true only for `strict`, false otherwise). Precedence: CLI flag /
+        // `--allow-all-domains` escape hatch > config > preset > default(off) —
+        // mirrors `proxy_forced`, with the preset threaded in as the lowest
+        // layer. So `--preset strict` fails closed to the domain allowlist,
+        // while an explicit `--allow-all-domains` (OFF wins) or
+        // `proxy.default_allowlist = false` still overrides strict's baseline.
+        // `--allow-all-domains` additionally forces allow-all: main.rs uses
+        // `allow_all_domains` to clear any explicit `allowed_domains` file for
+        // the run. With no preset the baseline is Standard (false), so this
+        // resolves exactly as before — no regression.
+        let default_allowlist = cli.default_allowlist.resolve(
+            self.proxy
+                .default_allowlist
+                .unwrap_or(baseline.default_allowlist),
+        );
+        let allow_all_domains = cli.allow_all_domains;
+
         // Proxy log file: CLI > config
         let proxy_log_file = cli
             .proxy_log_file
@@ -86,6 +165,92 @@ impl Config {
             level_str.parse::<crate::proxy::ProxyLogLevel>()?
         } else {
             crate::proxy::ProxyLogLevel::None
+        };
+
+        // Proxy timeout: CLI > config > default (60s)
+        let proxy_timeout =
+            std::time::Duration::from_secs(cli.proxy_timeout.or(self.proxy.timeout).unwrap_or(60));
+
+        // Upstream (corporate) proxy: CLI > config. Parse+validate the URL here so
+        // a malformed value fails config loading (fail-closed) rather than being
+        // silently ignored at connection time.
+        let proxy_upstream = match cli.proxy_upstream.or_else(|| self.proxy.upstream.clone()) {
+            Some(url) => Some(
+                crate::proxy::UpstreamProxy::parse(&url)
+                    .map_err(|e| ConfigError::Validation(format!("proxy.upstream: {e}")))?,
+            ),
+            None => None,
+        };
+
+        // Upstream no-proxy list: hosts that BYPASS the upstream and connect
+        // DIRECTLY (standard NO_PROXY behavior). CLI over config (mirrors
+        // proxy.upstream's precedence), then MERGE the ambient NO_PROXY/no_proxy
+        // env so an existing corporate setup works out of the box. Every entry is
+        // normalized (lowercase, leading dots stripped; empty and bare `*`
+        // dropped). This is a no-op at runtime when proxy.upstream is unset — the
+        // list is only consulted on the upstream-forward branch of the proxy.
+        let proxy_upstream_no_proxy = {
+            let base: Vec<String> = if cli.proxy_upstream_no_proxy.is_empty() {
+                self.proxy.upstream_no_proxy.clone().unwrap_or_default()
+            } else {
+                cli.proxy_upstream_no_proxy.clone()
+            };
+            let mut merged: Vec<String> = base
+                .iter()
+                .filter_map(|e| crate::proxy::normalize_no_proxy_entry(e))
+                .collect();
+            if let Some(env) = no_proxy_env {
+                merged.extend(crate::proxy::parse_no_proxy_list(&env));
+            }
+            merged.sort_unstable();
+            merged.dedup();
+            merged
+        };
+
+        // Blocklist subscriptions (issue #144, Phase 1). GLOBAL-only, tighten-only.
+        // Parsed here so an invalid `refresh` value fails config loading (a typo
+        // is surfaced, not silently ignored). The cache lives under the cplt
+        // config dir (`~/.config/cplt/subscriptions/`) — OUTSIDE the sandbox's
+        // writable set, so the agent cannot poison it. When no blocklists are
+        // configured the set is empty and networking is unchanged from today.
+        let proxy_subscriptions = {
+            let refresh = match self.proxy.subscriptions.refresh.as_deref() {
+                Some(s) => crate::subscriptions::RefreshInterval::parse(s)
+                    .map_err(|e| ConfigError::Validation(format!("proxy.subscriptions.{e}")))?,
+                None => crate::subscriptions::RefreshInterval::Manual,
+            };
+            let mut blocklists = Vec::new();
+            for entry in &self.proxy.subscriptions.blocklists {
+                let url = entry.url().trim().to_string();
+                if url.is_empty() {
+                    return Err(ConfigError::Validation(
+                        "proxy.subscriptions.blocklists entry has an empty url".to_string(),
+                    ));
+                }
+                // Scheme allowlist, enforced at config-load time. Only https:// is
+                // fetched in production; file:// is permitted for a local mirror /
+                // offline + test path. Rejecting anything else here catches junk,
+                // `http://`, and `-`-prefixed values (which curl would otherwise try
+                // to parse as flags) before they ever reach the fetcher.
+                if !(url.starts_with("https://") || url.starts_with("file://")) {
+                    return Err(ConfigError::Validation(format!(
+                        "proxy.subscriptions.blocklists url {url:?} must start with \
+                         https:// (or file:// for a local mirror)"
+                    )));
+                }
+                blocklists.push(crate::subscriptions::BlocklistSubscription {
+                    url,
+                    sha256: entry.sha256().map(|s| s.trim().to_ascii_lowercase()),
+                });
+            }
+            let cache_dir = config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("subscriptions");
+            crate::subscriptions::SubscriptionSet {
+                refresh,
+                blocklists,
+                cache_dir,
+            }
         };
 
         // Allow private domains: merge CLI + config list, sort+dedup.
@@ -130,6 +295,18 @@ impl Config {
         }
         allow_write.extend(cli.allow_write);
 
+        // Allow-socket: merge config + CLI
+        let mut allow_socket: Vec<PathBuf> = Vec::new();
+        for s in &self.allow.socket {
+            match resolve_config_path(s, config_dir.as_ref()) {
+                Ok(p) => allow_socket.push(p),
+                Err(e) => {
+                    ui::warn(&format!("Warning: allow.socket path {s:?}: {e}"));
+                }
+            }
+        }
+        allow_socket.extend(cli.allow_socket);
+
         // Deny-paths: merge config + CLI
         // SECURITY: config deny paths MUST resolve — a silently dropped deny is dangerous
         let mut deny_paths: Vec<PathBuf> = Vec::new();
@@ -154,12 +331,13 @@ impl Config {
             !self.sandbox.validate.unwrap_or(true)
         };
 
-        // Allow-env-files: CLI flag wins, then config, then false (deny by default)
-        let allow_env_files = if cli.allow_env_files {
-            true
-        } else {
-            self.sandbox.allow_env_files.unwrap_or(false)
-        };
+        // Allow-env-files: explicit CLI flag wins, then explicit config value,
+        // then the preset baseline (false when no preset — deny by default).
+        let allow_env_files = cli
+            .allow_env_files
+            .to_option()
+            .or(self.sandbox.allow_env_files)
+            .unwrap_or(baseline.allow_env_files);
 
         // Allow-ports: merge config + CLI
         let mut allow_ports = self.allow.ports.clone();
@@ -173,12 +351,13 @@ impl Config {
         allow_localhost.sort_unstable();
         allow_localhost.dedup();
 
-        // Allow-localhost-any: CLI flag wins, then config, then false
-        let allow_localhost_any = if cli.allow_localhost_any {
-            true
-        } else {
-            self.sandbox.allow_localhost_any.unwrap_or(false)
-        };
+        // Allow-localhost-any: explicit CLI flag wins, then explicit config
+        // value, then the preset baseline (false when no preset).
+        let allow_localhost_any = cli
+            .allow_localhost_any
+            .to_option()
+            .or(self.sandbox.allow_localhost_any)
+            .unwrap_or(baseline.allow_localhost_any);
 
         // Pass-env: merge config + CLI
         let mut pass_env = self.sandbox.pass_env.clone();
@@ -193,12 +372,13 @@ impl Config {
             self.sandbox.inherit_env.unwrap_or(false)
         };
 
-        // Allow-lifecycle-scripts: CLI flag wins, then config, then false (blocked by default)
-        let allow_lifecycle_scripts = if cli.allow_lifecycle_scripts {
-            true
-        } else {
-            self.sandbox.allow_lifecycle_scripts.unwrap_or(false)
-        };
+        // Allow-lifecycle-scripts: explicit CLI flag wins, then explicit config
+        // value, then the preset baseline (false when no preset — blocked).
+        let allow_lifecycle_scripts = cli
+            .allow_lifecycle_scripts
+            .to_option()
+            .or(self.sandbox.allow_lifecycle_scripts)
+            .unwrap_or(baseline.allow_lifecycle_scripts);
 
         // Allow-gpg-signing: CLI flag wins, then config, then false (blocked by default)
         let allow_gpg_signing = if cli.allow_gpg_signing {
@@ -217,19 +397,33 @@ impl Config {
             self.sandbox.allow_jvm_attach.unwrap_or(false)
         };
 
-        // Allow-docker: CLI flag wins, then config, then false (blocked by default)
-        let allow_docker = if cli.allow_docker {
+        // Allow-msbuild: CLI flag wins, then config, then false (blocked by default)
+        let allow_msbuild = if cli.allow_msbuild {
             true
         } else {
-            self.sandbox.allow_docker.unwrap_or(false)
+            self.sandbox.allow_msbuild.unwrap_or(false)
         };
 
-        // Allow-tmp-exec: CLI flag wins, then config, then false (blocked by default)
-        let allow_tmp_exec = if cli.allow_tmp_exec {
-            true
-        } else {
-            self.sandbox.allow_tmp_exec.unwrap_or(false)
-        };
+        // Gradle init script: config-only opt-in (default false). Writes a
+        // cplt-managed file into the Gradle user home — behavior change the
+        // user must explicitly ask for.
+        let gradle_init = self.sandbox.gradle_init.unwrap_or(false);
+
+        // Allow-docker: explicit CLI flag wins, then explicit config value,
+        // then the preset baseline (false when no preset — blocked).
+        let allow_docker = cli
+            .allow_docker
+            .to_option()
+            .or(self.sandbox.allow_docker)
+            .unwrap_or(baseline.allow_docker);
+
+        // Allow-tmp-exec: explicit CLI flag wins, then explicit config value,
+        // then the preset baseline (false when no preset — blocked).
+        let allow_tmp_exec = cli
+            .allow_tmp_exec
+            .to_option()
+            .or(self.sandbox.allow_tmp_exec)
+            .unwrap_or(baseline.allow_tmp_exec);
 
         // Allow-cache-exec: merge config + CLI (list of subdir names)
         let mut allow_cache_exec = self.sandbox.allow_cache_exec.clone();
@@ -256,19 +450,34 @@ impl Config {
             .scratch
             .resolve(self.sandbox.scratch_dir.unwrap_or(true));
 
+        // Use-bubblewrap: tri-state. --use-bubblewrap/--no-bubblewrap resolve via
+        // FeatureToggle (off wins if both set); otherwise fall through to config,
+        // then None (auto-detect).
+        let use_bubblewrap = cli
+            .use_bubblewrap
+            .to_option()
+            .or(self.sandbox.use_bubblewrap);
+
         // Quiet: FeatureToggle resolves --quiet/--no-quiet (default: off)
         let quiet = cli.quiet.resolve(self.sandbox.quiet.unwrap_or(false));
+
+        // Audit: FeatureToggle resolves --no-audit against config (default: on).
+        // The post-session report is on by default; --no-audit forces it off.
+        let audit = cli.audit.resolve(self.sandbox.audit.unwrap_or(true));
 
         // Yes: FeatureToggle resolves --yes/--no-yes (default: off)
         let yes = cli.yes.resolve(self.sandbox.yes.unwrap_or(false));
 
         // gh-guard: CLI flag overrides enabled; sub-options come from [gh_proxy] config.
         // Backward compat: old `sandbox.gh_proxy = true` is treated as `gh_guard.enabled = true`.
+        // Precedence: CLI flag > config value > preset baseline > default(off).
+        // Only `strict` sets the baseline on — every other preset (and none)
+        // leaves it at `false`, so resolution is unchanged for them.
         let gh_guard_enabled_default = self
             .gh_guard
             .enabled
             .or(self.sandbox.gh_proxy)
-            .unwrap_or(false);
+            .unwrap_or(baseline.gh_guard_enabled);
         let gh_guard_enabled = cli.gh_guard.resolve(gh_guard_enabled_default);
         let gh_guard = GhGuardPolicy {
             enabled: gh_guard_enabled,
@@ -284,11 +493,13 @@ impl Config {
         };
 
         // git-guard: CLI flag overrides enabled. Backward compat from sandbox.git_push_prevention.
+        // Precedence: CLI flag > config value > preset baseline > default(off).
+        // Only `strict` sets the baseline on; unchanged for every other case.
         let git_guard_enabled_default = self
             .git_guard
             .enabled
             .or(self.sandbox.git_push_prevention)
-            .unwrap_or(false);
+            .unwrap_or(baseline.git_guard_enabled);
         let git_guard_enabled = cli.git_push_prevention.resolve(git_guard_enabled_default);
         let git_guard = GitGuardPolicy {
             enabled: git_guard_enabled,
@@ -315,6 +526,7 @@ impl Config {
         for p in allow_read
             .iter()
             .chain(allow_write.iter())
+            .chain(allow_socket.iter())
             .chain(deny_paths.iter())
         {
             validate_sbpl_path(p)?;
@@ -347,14 +559,22 @@ impl Config {
 
         Ok(Resolved {
             with_proxy,
+            proxy_forced,
             proxy_port,
             blocked_domains,
             allowed_domains,
+            default_allowlist,
+            allow_all_domains,
             proxy_log_file,
             proxy_log_level,
+            proxy_timeout,
+            proxy_upstream,
+            proxy_upstream_no_proxy,
+            proxy_subscriptions,
             allow_private_domains,
             allow_read,
             allow_write,
+            allow_socket,
             deny_paths,
             allow_ports,
             allow_localhost,
@@ -367,20 +587,37 @@ impl Config {
             allow_gpg_signing,
             deny_clipboard,
             allow_jvm_attach,
+            allow_msbuild,
+            gradle_init,
             allow_docker,
             allow_tmp_exec,
             allow_cache_exec,
             allow_cache_exec_any,
             allow_browser,
             scratch_dir,
+            use_bubblewrap,
             quiet,
+            audit,
             yes,
             gh_guard,
             git_guard,
+            preset,
             agent: self.sandbox.agent.clone(),
             deny_env: Vec::new(),
         })
     }
+}
+
+/// Read the ambient `NO_PROXY`/`no_proxy` environment value, if any. Kept as a
+/// tiny standalone fn so there is a single place cplt reaches into the process
+/// environment for upstream-proxy-bypass configuration. cplt runs OUTSIDE the
+/// sandbox, so this reads the user's own shell environment — exactly the
+/// existing corporate `NO_PROXY` setup we want to honor.
+fn no_proxy_env_value() -> Option<String> {
+    std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 impl Resolved {
@@ -394,6 +631,33 @@ impl Resolved {
             disabled.push(HardeningCategory::GitSigning);
         }
         disabled
+    }
+
+    /// Reconcile `proxy_forced` with `allow_localhost_any`, which are mutually
+    /// exclusive.
+    ///
+    /// Security-critical (#53): `proxy_forced` locks kernel egress to the proxy
+    /// port (Linux drops the default `*:443` Landlock allow; macOS SBPL pins
+    /// `localhost:<proxy_port>`). `allow_localhost_any`, by contrast, disables
+    /// kernel-level TCP-connect restriction *entirely* (Landlock net rules are
+    /// port-based and cannot pin localhost, so honoring "any localhost port"
+    /// means not restricting connect at all). Enforcing both would leave direct
+    /// egress to any `host:443` wide open under the exact flag meant to close it.
+    ///
+    /// Rather than refuse to launch — `allow_localhost_any` is commonly set in
+    /// user config or proposed by JVM/Gradle repos, so erroring would make
+    /// `proxy.forced` unusable there — `proxy.forced` **wins**: this forces
+    /// `allow_localhost_any` off so `restrict_net_connect` stays on and egress is
+    /// actually locked. Returns `true` when it superseded `allow_localhost_any`
+    /// (the caller should warn). Call AFTER `apply_repo_config` so it also
+    /// overrides a repo-proposed value.
+    #[must_use]
+    pub fn reconcile_proxy_forced(&mut self) -> bool {
+        if self.proxy_forced && self.allow_localhost_any {
+            self.allow_localhost_any = false;
+            return true;
+        }
+        false
     }
 
     /// Print comprehensive sandbox configuration summary to stderr.
@@ -417,6 +681,13 @@ impl Resolved {
         eprintln!("{blue}[cplt]{nc} ── Sandbox Configuration ─────────────────────────");
         eprintln!();
 
+        if let Some(preset) = self.preset {
+            eprintln!(
+                "{blue}[cplt]{nc}  {dim}Preset:{nc}        {green}{preset}{nc}         {dim}baseline — individual flags still override{nc}"
+            );
+            eprintln!();
+        }
+
         // Filesystem
         eprintln!("{blue}[cplt]{nc}  {dim}Filesystem:{nc}");
         eprintln!(
@@ -435,6 +706,14 @@ impl Resolved {
             for p in &self.allow_write {
                 eprintln!(
                     "{blue}[cplt]{nc}    Extra write:   {yellow}allowed{nc}     {}",
+                    p.display()
+                );
+            }
+        }
+        if !self.allow_socket.is_empty() {
+            for p in &self.allow_socket {
+                eprintln!(
+                    "{blue}[cplt]{nc}    Socket:        {yellow}allowed{nc}     {}",
                     p.display()
                 );
             }
@@ -507,6 +786,11 @@ impl Resolved {
         if self.allow_jvm_attach {
             eprintln!(
                 "{blue}[cplt]{nc}    JVM attach:    {yellow}allowed{nc}     {dim}.java_pid* sockets (--allow-jvm-attach){nc}"
+            );
+        }
+        if self.allow_msbuild {
+            eprintln!(
+                "{blue}[cplt]{nc}    MSBuild:       {yellow}allowed{nc}     {dim}MSBuild<pid> sockets (--allow-msbuild){nc}"
             );
         }
         if self.allow_browser {
@@ -590,6 +874,12 @@ impl Resolved {
                     "{blue}[cplt]{nc}    Private:       {yellow}allowed{nc}     {dim}{}{}",
                     self.allow_private_domains.join(", "),
                     nc
+                );
+            }
+            if let Some(ref up) = self.proxy_upstream {
+                eprintln!(
+                    "{blue}[cplt]{nc}    Upstream:      {green}on{nc}          {dim}{}:{}{nc}",
+                    up.host, up.port
                 );
             }
             if let Some(ref lf) = self.proxy_log_file {
@@ -748,6 +1038,12 @@ impl Resolved {
         if repo_config.propose.allow_jvm_attach == Some(true) && is_approved("allow_jvm_attach") {
             self.allow_jvm_attach = true;
         }
+        if repo_config.propose.allow_msbuild == Some(true) && is_approved("allow_msbuild") {
+            self.allow_msbuild = true;
+        }
+        if repo_config.propose.gradle_init == Some(true) && is_approved("gradle_init") {
+            self.gradle_init = true;
+        }
         if repo_config.propose.allow_docker == Some(true) && is_approved("allow_docker") {
             self.allow_docker = true;
         }
@@ -794,6 +1090,14 @@ impl Resolved {
                 }
             }
         }
+        if is_approved("allow.socket") {
+            for path_str in &repo_config.propose.allow.socket {
+                let path = expand_tilde(path_str);
+                if !self.allow_socket.contains(&path) {
+                    self.allow_socket.push(path);
+                }
+            }
+        }
 
         // Port proposals
         if is_approved("allow.ports") {
@@ -837,7 +1141,7 @@ impl Resolved {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::FeatureToggle;
+    use super::super::types::{FeatureToggle, Preset};
     use super::*;
 
     #[test]
@@ -891,6 +1195,18 @@ validate = false
     }
 
     #[test]
+    fn gradle_init_defaults_false_and_config_enables() {
+        // Default: off (opt-in — cplt does not write tool config dirs unprompted)
+        let resolved = Config::default().merge(CliFlags::default()).unwrap();
+        assert!(!resolved.gradle_init);
+
+        // Config opt-in
+        let config: Config = toml::from_str("[sandbox]\ngradle_init = true\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(resolved.gradle_init);
+    }
+
+    #[test]
     fn cli_proxy_flag_overrides_config() {
         let config: Config = toml::from_str("[proxy]\nenabled = false\n").unwrap();
         let resolved = config
@@ -919,6 +1235,172 @@ validate = false
         let config: Config = toml::from_str("[proxy]\nenabled = true\n").unwrap();
         let resolved = config.merge(CliFlags::default()).unwrap();
         assert!(resolved.with_proxy);
+    }
+
+    #[test]
+    fn cli_proxy_forced_flag_overrides_config_disabled() {
+        let config: Config = toml::from_str("[proxy]\nforced = false\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                proxy_forced: FeatureToggle::ForceOn,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved.proxy_forced);
+    }
+
+    #[test]
+    fn no_proxy_forced_flag_overrides_config_enabled() {
+        let config: Config = toml::from_str("[proxy]\nforced = true\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                proxy_forced: FeatureToggle::ForceOff,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!resolved.proxy_forced);
+    }
+
+    #[test]
+    fn config_proxy_forced_used_when_no_cli_flag() {
+        let config: Config = toml::from_str("[proxy]\nforced = true\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(resolved.proxy_forced);
+    }
+
+    // ── proxy.default_allowlist (#52) precedence ────────────────────────
+
+    #[test]
+    fn default_allowlist_off_by_default() {
+        // Critical: no config, no flags => feature stays OFF (allow-all).
+        let config: Config = toml::from_str("").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.default_allowlist,
+            "default must be OFF (no behaviour change)"
+        );
+        assert!(!resolved.allow_all_domains);
+    }
+
+    #[test]
+    fn config_default_allowlist_used_when_no_cli_flag() {
+        let config: Config = toml::from_str("[proxy]\ndefault_allowlist = true\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(resolved.default_allowlist);
+    }
+
+    #[test]
+    fn cli_default_allowlist_overrides_config_disabled() {
+        let config: Config = toml::from_str("[proxy]\ndefault_allowlist = false\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                default_allowlist: FeatureToggle::ForceOn,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved.default_allowlist);
+    }
+
+    #[test]
+    fn allow_all_domains_overrides_config_enabled() {
+        // --allow-all-domains is the OFF side of the toggle: it wins over the
+        // config default AND records the escape-hatch flag.
+        let config: Config = toml::from_str("[proxy]\ndefault_allowlist = true\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                default_allowlist: FeatureToggle::from_pair(false, true),
+                allow_all_domains: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            !resolved.default_allowlist,
+            "--allow-all-domains must disable the default allowlist"
+        );
+        assert!(resolved.allow_all_domains);
+    }
+
+    #[test]
+    fn proxy_forced_supersedes_allow_localhost_any() {
+        // #53: proxy.forced (lock egress to proxy port) and allow_localhost_any
+        // (disable kernel net restriction) are mutually exclusive. proxy.forced
+        // wins: allow_localhost_any is forced off (so net restriction stays on)
+        // rather than erroring, which would make proxy.forced unusable wherever
+        // allow_localhost_any is set. The caller warns when this returns true.
+        let config: Config =
+            toml::from_str("[proxy]\nforced = true\n[sandbox]\nallow_localhost_any = true\n")
+                .unwrap();
+        let mut resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(resolved.proxy_forced);
+        assert!(resolved.allow_localhost_any);
+        assert!(
+            resolved.reconcile_proxy_forced(),
+            "must report that it superseded allow_localhost_any"
+        );
+        assert!(
+            !resolved.allow_localhost_any,
+            "allow_localhost_any must be forced off so net restriction stays on"
+        );
+    }
+
+    #[test]
+    fn proxy_forced_supersedes_repo_proposed_allow_localhost_any() {
+        // Must supersede regardless of WHERE allow_localhost_any came from: here
+        // it is enabled via an approved repo proposal, applied after merge —
+        // exactly the silent-downgrade path the reconciliation must override.
+        let config: Config = toml::from_str("[proxy]\nforced = true\n").unwrap();
+        let mut resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(!resolved.reconcile_proxy_forced());
+        let repo_config = crate::repo_config::RepoConfig {
+            propose: crate::repo_config::ProposeSection {
+                allow_localhost_any: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        resolved.apply_repo_config(&repo_config, &["allow_localhost_any"]);
+        assert!(resolved.allow_localhost_any);
+        assert!(resolved.reconcile_proxy_forced());
+        assert!(!resolved.allow_localhost_any);
+    }
+
+    #[test]
+    fn proxy_forced_alone_supersedes_nothing() {
+        let config: Config = toml::from_str("[proxy]\nforced = true\n").unwrap();
+        let mut resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(!resolved.reconcile_proxy_forced());
+    }
+
+    #[test]
+    fn allow_localhost_any_alone_is_untouched() {
+        let config: Config = toml::from_str("[sandbox]\nallow_localhost_any = true\n").unwrap();
+        let mut resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(resolved.allow_localhost_any);
+        assert!(!resolved.proxy_forced);
+        assert!(!resolved.reconcile_proxy_forced());
+        assert!(
+            resolved.allow_localhost_any,
+            "allow_localhost_any must be preserved when proxy.forced is off"
+        );
+    }
+
+    #[test]
+    fn proxy_forced_defaults_false_when_neither_flag_nor_config() {
+        let config = Config::default();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(!resolved.proxy_forced);
+    }
+
+    #[test]
+    fn no_proxy_forced_wins_over_proxy_forced_flag() {
+        let config = Config::default();
+        let resolved = config
+            .merge(CliFlags {
+                proxy_forced: FeatureToggle::from_pair(true, true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!resolved.proxy_forced);
     }
 
     #[test]
@@ -1031,7 +1513,7 @@ validate = false
         let config = Config::default();
         let resolved = config
             .merge(CliFlags {
-                allow_env_files: true,
+                allow_env_files: FeatureToggle::ForceOn,
                 ..Default::default()
             })
             .unwrap();
@@ -1101,6 +1583,68 @@ validate = false
             })
             .unwrap();
         assert!(!resolved.quiet, "--no-quiet should always win over --quiet");
+    }
+
+    #[test]
+    fn cli_use_bubblewrap_overrides_config_disabled() {
+        let config: Config = toml::from_str("[sandbox]\nuse_bubblewrap = false\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                use_bubblewrap: FeatureToggle::ForceOn,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolved.use_bubblewrap, Some(true));
+    }
+
+    #[test]
+    fn cli_no_bubblewrap_overrides_config_enabled() {
+        let config: Config = toml::from_str("[sandbox]\nuse_bubblewrap = true\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                use_bubblewrap: FeatureToggle::ForceOff,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolved.use_bubblewrap, Some(false));
+    }
+
+    #[test]
+    fn config_use_bubblewrap_used_when_no_cli_flag() {
+        let config: Config = toml::from_str("[sandbox]\nuse_bubblewrap = true\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert_eq!(
+            resolved.use_bubblewrap,
+            Some(true),
+            "config value should be deserialized and used when no CLI flag is set"
+        );
+    }
+
+    #[test]
+    fn use_bubblewrap_none_when_neither_flag_nor_config() {
+        let config = Config::default();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert_eq!(
+            resolved.use_bubblewrap, None,
+            "no flag and no config → None (auto-detect)"
+        );
+    }
+
+    #[test]
+    fn no_bubblewrap_wins_over_use_bubblewrap_flag() {
+        let config = Config::default();
+        // FeatureToggle::from_pair(true, true) → ForceOff (off wins)
+        let resolved = config
+            .merge(CliFlags {
+                use_bubblewrap: FeatureToggle::from_pair(true, true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            resolved.use_bubblewrap,
+            Some(false),
+            "--no-bubblewrap should always win over --use-bubblewrap"
+        );
     }
 
     #[test]
@@ -1215,6 +1759,35 @@ validate = false
     }
 
     #[test]
+    fn apply_repo_config_gradle_init_proposal_needs_approval() {
+        let repo_config = crate::repo_config::RepoConfig {
+            propose: crate::repo_config::ProposeSection {
+                gradle_init: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Proposed key surfaces in the trust review list
+        assert_eq!(
+            crate::repo_config::proposed_keys(&repo_config.propose),
+            vec!["gradle_init"]
+        );
+
+        // Without approval: stays off
+        let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
+        let unapproved = resolved.apply_repo_config(&repo_config, &[]);
+        assert!(!resolved.gradle_init);
+        assert_eq!(unapproved, vec!["gradle_init"]);
+
+        // With approval: takes effect
+        let mut resolved = Config::default().merge(CliFlags::default()).unwrap();
+        let unapproved = resolved.apply_repo_config(&repo_config, &["gradle_init"]);
+        assert!(resolved.gradle_init);
+        assert!(unapproved.is_empty());
+    }
+
+    #[test]
     fn apply_repo_config_path_proposals() {
         let config = Config::default();
         let mut resolved = config.merge(CliFlags::default()).unwrap();
@@ -1265,6 +1838,417 @@ validate = false
             resolved
                 .allow_private_domains
                 .contains(&"intern.nav.no".to_string())
+        );
+    }
+
+    // ── Policy presets (issue #59) ───────────────────────────────────
+    //
+    // The preset sets a BASELINE for five toggles; explicit individual
+    // flags/config values override it. `standard`/no-preset is a no-op
+    // baseline equal to cplt's hardcoded defaults.
+
+    /// Snapshot of the five preset-controlled toggle values, for terse asserts.
+    fn toggle_snapshot(r: &Resolved) -> (bool, bool, bool, bool, bool) {
+        (
+            r.allow_localhost_any,
+            r.allow_env_files,
+            r.allow_tmp_exec,
+            r.allow_docker,
+            r.allow_lifecycle_scripts,
+        )
+    }
+
+    #[test]
+    fn preset_strict_maps_to_all_off() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            toggle_snapshot(&resolved),
+            (false, false, false, false, false)
+        );
+        assert_eq!(resolved.preset, Some(Preset::Strict));
+    }
+
+    #[test]
+    fn preset_standard_maps_to_all_off() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Standard),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            toggle_snapshot(&resolved),
+            (false, false, false, false, false)
+        );
+        // scratch dir stays on by default — not a preset-controlled toggle.
+        assert!(resolved.scratch_dir);
+    }
+
+    #[test]
+    fn preset_permissive_maps_localhost_tmp_lifecycle_on() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Permissive),
+                ..Default::default()
+            })
+            .unwrap();
+        // localhost, tmp exec, lifecycle ON; env files + docker OFF.
+        assert_eq!(toggle_snapshot(&resolved), (true, false, true, false, true));
+    }
+
+    #[test]
+    fn preset_full_trust_maps_to_all_on() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::FullTrust),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(toggle_snapshot(&resolved), (true, true, true, true, true));
+    }
+
+    #[test]
+    fn preset_from_name_roundtrips_canonical_names() {
+        assert_eq!(Preset::from_name("strict"), Some(Preset::Strict));
+        assert_eq!(Preset::from_name("standard"), Some(Preset::Standard));
+        assert_eq!(Preset::from_name("permissive"), Some(Preset::Permissive));
+        assert_eq!(Preset::from_name("full-trust"), Some(Preset::FullTrust));
+        assert_eq!(Preset::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn preset_enabled_dangerous_names_matches_toggles() {
+        // Safe presets enable nothing dangerous.
+        assert!(Preset::Strict.enabled_dangerous_names().is_empty());
+        assert!(Preset::Standard.enabled_dangerous_names().is_empty());
+        // Permissive names exactly its three toggles, in display order.
+        assert_eq!(
+            Preset::Permissive.enabled_dangerous_names(),
+            vec!["tmp-exec", "localhost-any", "lifecycle-scripts"]
+        );
+        // Full-trust adds docker + env-files.
+        assert_eq!(
+            Preset::FullTrust.enabled_dangerous_names(),
+            vec![
+                "tmp-exec",
+                "localhost-any",
+                "lifecycle-scripts",
+                "docker",
+                "env-files"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_preset_equals_standard_defaults() {
+        // No preset must be byte-for-byte the same five toggles as `standard`
+        // (and as today's hardcoded defaults) — no behavior change.
+        let none = Config::default().merge(CliFlags::default()).unwrap();
+        let standard = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Standard),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(toggle_snapshot(&none), (false, false, false, false, false));
+        assert_eq!(toggle_snapshot(&none), toggle_snapshot(&standard));
+        assert_eq!(none.preset, None);
+    }
+
+    #[test]
+    fn explicit_config_value_overrides_preset() {
+        // preset = permissive (tmp exec ON) but an explicit config value pins it
+        // OFF → tmp exec is off, everything else follows permissive.
+        let config: Config =
+            toml::from_str("[sandbox]\npreset = \"permissive\"\nallow_tmp_exec = false\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.allow_tmp_exec,
+            "explicit config value must win over preset"
+        );
+        assert!(
+            resolved.allow_localhost_any,
+            "other permissive toggles still apply"
+        );
+        assert!(resolved.allow_lifecycle_scripts);
+    }
+
+    #[test]
+    fn explicit_cli_flag_overrides_preset() {
+        // --preset permissive --no-allow-tmp-exec → permissive-except-tmp-exec.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Permissive),
+                allow_tmp_exec: FeatureToggle::ForceOff,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            !resolved.allow_tmp_exec,
+            "explicit CLI flag must win over preset"
+        );
+        assert!(resolved.allow_localhost_any);
+        assert!(resolved.allow_lifecycle_scripts);
+    }
+
+    #[test]
+    fn cli_flag_forces_toggle_on_over_strict_preset() {
+        // --preset strict --allow-docker → docker on despite the strict baseline.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                allow_docker: FeatureToggle::ForceOn,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved.allow_docker);
+        assert!(!resolved.allow_tmp_exec, "other strict toggles remain off");
+    }
+
+    #[test]
+    fn cli_preset_overrides_config_preset() {
+        // config preset = full-trust, CLI --preset strict → strict wins.
+        let config: Config = toml::from_str("[sandbox]\npreset = \"full-trust\"\n").unwrap();
+        let resolved = config
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            toggle_snapshot(&resolved),
+            (false, false, false, false, false)
+        );
+        assert_eq!(resolved.preset, Some(Preset::Strict));
+    }
+
+    #[test]
+    fn config_preset_applies_when_no_cli_preset() {
+        let config: Config = toml::from_str("[sandbox]\npreset = \"full-trust\"\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert_eq!(toggle_snapshot(&resolved), (true, true, true, true, true));
+        assert_eq!(resolved.preset, Some(Preset::FullTrust));
+    }
+
+    #[test]
+    fn preset_deserialize_rejects_unknown_value() {
+        let err = toml::from_str::<Config>("[sandbox]\npreset = \"yolo\"\n").unwrap_err();
+        assert!(err.to_string().contains("invalid preset"), "got: {err}");
+    }
+
+    /// Snapshot of the four safety-feature values a preset can set as a
+    /// baseline: (gh_guard.enabled, git_guard.enabled, proxy_forced,
+    /// default_allowlist).
+    fn posture_snapshot(r: &Resolved) -> (bool, bool, bool, bool) {
+        (
+            r.gh_guard.enabled,
+            r.git_guard.enabled,
+            r.proxy_forced,
+            r.default_allowlist,
+        )
+    }
+
+    #[test]
+    fn preset_strict_enables_guards_and_forced_proxy() {
+        // strict is a real posture: five toggles off, but the safety features on.
+        // Full network lockdown: gh_guard + git_guard + proxy_forced +
+        // fail-closed default_allowlist all on together.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            toggle_snapshot(&resolved),
+            (false, false, false, false, false)
+        );
+        assert_eq!(posture_snapshot(&resolved), (true, true, true, true));
+        // proxy.forced (kernel egress) and default_allowlist (domain filtering)
+        // are orthogonal and compose — both apply under strict.
+        assert!(resolved.proxy_forced && resolved.default_allowlist);
+    }
+
+    #[test]
+    fn preset_strict_enables_default_allowlist() {
+        // strict's baseline flips the fail-closed domain allowlist ON — the glue
+        // that turns strict into a FULL network lockdown.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved.default_allowlist);
+    }
+
+    #[test]
+    fn explicit_config_default_allowlist_false_overrides_strict() {
+        // Explicit `proxy.default_allowlist = false` must win over strict's
+        // baseline (explicit config > preset) — opt into strict but disable the
+        // allowlist.
+        let config: Config =
+            toml::from_str("[sandbox]\npreset = \"strict\"\n[proxy]\ndefault_allowlist = false\n")
+                .unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.default_allowlist,
+            "explicit config false must override strict baseline"
+        );
+        // The rest of strict's posture is untouched.
+        assert!(resolved.proxy_forced && resolved.gh_guard.enabled && resolved.git_guard.enabled);
+    }
+
+    #[test]
+    fn allow_all_domains_escape_hatch_overrides_strict() {
+        // `--preset strict --allow-all-domains`: the OFF side of the toggle wins
+        // over strict's baseline (explicit off > preset), so the allowlist is
+        // disabled while the rest of strict's lockdown stays on.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                default_allowlist: FeatureToggle::from_pair(false, true),
+                allow_all_domains: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            !resolved.default_allowlist,
+            "--allow-all-domains must override strict's baseline allowlist"
+        );
+        assert!(resolved.allow_all_domains);
+        // strict's other safety features are unaffected by the escape hatch.
+        assert!(resolved.proxy_forced && resolved.gh_guard.enabled && resolved.git_guard.enabled);
+    }
+
+    #[test]
+    fn preset_standard_leaves_guards_and_proxy_off() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Standard),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(posture_snapshot(&resolved), (false, false, false, false));
+    }
+
+    #[test]
+    fn preset_permissive_leaves_guards_and_proxy_off() {
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Permissive),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(posture_snapshot(&resolved), (false, false, false, false));
+    }
+
+    #[test]
+    fn preset_full_trust_leaves_guards_and_proxy_off() {
+        // full-trust weakens the sandbox but does NOT touch the safety features.
+        let resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::FullTrust),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(posture_snapshot(&resolved), (false, false, false, false));
+    }
+
+    #[test]
+    fn no_preset_equals_standard_posture_defaults() {
+        // The critical no-regression test: no preset must resolve EXACTLY like
+        // `standard` (and today's hardcoded defaults) across every posture
+        // field — guards off, forced proxy off, default allowlist off — not
+        // just the five toggles.
+        let none = Config::default().merge(CliFlags::default()).unwrap();
+        let standard = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Standard),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(posture_snapshot(&none), (false, false, false, false));
+        assert_eq!(posture_snapshot(&none), posture_snapshot(&standard));
+        assert_eq!(toggle_snapshot(&none), toggle_snapshot(&standard));
+        // No preset must NOT enable the fail-closed allowlist — today's behavior.
+        assert!(!none.default_allowlist);
+    }
+
+    #[test]
+    fn explicit_config_gh_guard_disabled_overrides_strict() {
+        // preset = strict (gh_guard baseline ON) but an explicit config value
+        // pins it OFF → explicit wins; git_guard + forced proxy still follow strict.
+        let config: Config =
+            toml::from_str("[sandbox]\npreset = \"strict\"\n[gh_guard]\nenabled = false\n")
+                .unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.gh_guard.enabled,
+            "explicit gh_guard.enabled=false must win over strict baseline"
+        );
+        assert!(resolved.git_guard.enabled, "git_guard still follows strict");
+        assert!(resolved.proxy_forced, "proxy.forced still follows strict");
+    }
+
+    #[test]
+    fn explicit_config_git_guard_disabled_overrides_strict() {
+        let config: Config =
+            toml::from_str("[sandbox]\npreset = \"strict\"\n[git_guard]\nenabled = false\n")
+                .unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.git_guard.enabled,
+            "explicit git_guard.enabled=false must win over strict baseline"
+        );
+        assert!(resolved.gh_guard.enabled);
+        assert!(resolved.proxy_forced);
+    }
+
+    #[test]
+    fn explicit_config_proxy_forced_disabled_overrides_strict() {
+        let config: Config =
+            toml::from_str("[sandbox]\npreset = \"strict\"\n[proxy]\nforced = false\n").unwrap();
+        let resolved = config.merge(CliFlags::default()).unwrap();
+        assert!(
+            !resolved.proxy_forced,
+            "explicit proxy.forced=false must win over strict baseline"
+        );
+        assert!(resolved.gh_guard.enabled);
+        assert!(resolved.git_guard.enabled);
+    }
+
+    #[test]
+    fn strict_preset_plus_allow_localhost_any_reconciles_off() {
+        // #53 interaction: --preset strict turns proxy.forced ON (baseline);
+        // an explicit --allow-localhost-any turns that toggle ON (CLI wins over
+        // baseline). The two are mutually exclusive, so reconcile forces
+        // allow_localhost_any back off (with the caller warning) — proxy.forced
+        // wins and kernel egress stays locked.
+        let mut resolved = Config::default()
+            .merge(CliFlags {
+                preset: Some(Preset::Strict),
+                allow_localhost_any: FeatureToggle::ForceOn,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved.proxy_forced, "strict forces the proxy");
+        assert!(
+            resolved.allow_localhost_any,
+            "explicit flag set it on first"
+        );
+        assert!(
+            resolved.reconcile_proxy_forced(),
+            "reconcile must report it superseded allow_localhost_any"
+        );
+        assert!(
+            !resolved.allow_localhost_any,
+            "proxy.forced wins: localhost-any forced off"
         );
     }
 }

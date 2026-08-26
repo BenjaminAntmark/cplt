@@ -4,19 +4,19 @@ This document describes the security architecture of cplt, the threat model it a
 
 ## Supported Agents
 
-cplt sandboxes AI coding agents — currently **GitHub Copilot CLI**, **[OpenCode](https://opencode.ai/)**, **Google Gemini CLI**, **[Antigravity CLI](https://github.com/google-antigravity/antigravity-cli)**, and **[Pi](https://github.com/earendil-works/pi)**. All share the same core sandbox infrastructure (deny-default Seatbelt/Landlock profile, env sanitization, scratch dir), with agent-specific adaptations:
+cplt sandboxes AI coding agents — currently **GitHub Copilot CLI**, **[OpenCode](https://opencode.ai/)**, **Google Gemini CLI**, **[Antigravity CLI](https://github.com/google-antigravity/antigravity-cli)**, **[Pi](https://github.com/earendil-works/pi)**, and **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)**. All share the same core sandbox infrastructure (deny-default Seatbelt/Landlock profile, env sanitization, scratch dir), with agent-specific adaptations:
 
-| Property        | Copilot                             | OpenCode                                                            | Gemini                                    | Antigravity                                 | Pi                                          |
-|-----------------|-------------------------------------|---------------------------------------------------------------------|-------------------------------------------|----------------------------------------------|---------------------------------------------|
-| Auth mechanism  | GitHub token (Keychain, `GH_TOKEN`) | `/connect` device flow → `auth.json`, or API keys                   | Google OAuth (browser) or API key         | Google OAuth (browser / keyring session)     | API keys (Anthropic, OpenAI, Gemini, etc.)  |
-| Auth in sandbox | Token served via one-time file read (gh guard) or Keychain | Copilot auth stored in data dir; third-party keys need `--pass-env` | OAuth stored in `~/.gemini/`; key needs `--pass-env` | OAuth/session data stored in `~/.gemini/*` | Keys need `--pass-env`             |
-| Config dir      | `~/.copilot` (read/write)           | `~/.config/opencode` (read-only)                                    | `~/.gemini` (read/write)                  | `~/.gemini/config` (read/write)              | `~/.pi` (read/write)                       |
-| Data dir        | `~/Library/Caches/copilot`          | `~/.local/share/opencode` (write, no exec)                          | N/A (in config dir)                       | `~/.gemini/antigravity-cli` (read/write)     | `~/.pi/agent/bin` (read + exec)             |
-| State data dir  | N/A                                 | `~/.local/state/opencode` (write, no exec)                          | N/A                                       | N/A                                          | N/A                                         |
-| Keychain access | Yes (required for token storage)    | No                                                                  | Yes (extension integrity)                 | Yes (OAuth/keyring flow)                     | No                                          |
-| SEA extraction  | Yes (pre-sandbox)                   | No                                                                  | No                                        | No                                           | No                                          |
-| Env isolation   | `GH_TOKEN` not injected (one-time file); `COPILOT_*` passed | `GH_TOKEN`, `COPILOT_*` suppressed                                  | `GH_TOKEN`, `COPILOT_*` suppressed        | `GH_TOKEN`, `COPILOT_*` suppressed           | `GH_TOKEN`, `COPILOT_*` suppressed          |
-| Auto-detected   | Yes (priority 1)                    | Yes (priority 2)                                                    | Yes (priority 3)                          | Yes (priority 4)                             | No (explicit only — name collision risk)    |
+| Property        | Copilot                             | OpenCode                                                            | Gemini                                    | Antigravity                                 | Pi                                          | Claude Code                                  |
+|-----------------|-------------------------------------|---------------------------------------------------------------------|-------------------------------------------|----------------------------------------------|---------------------------------------------|----------------------------------------------|
+| Auth mechanism  | GitHub token (Keychain, `GH_TOKEN`) | `/connect` device flow → `auth.json`, or API keys                   | Google OAuth (browser) or API key         | Google OAuth (browser / keyring session)     | API keys (Anthropic, OpenAI, Gemini, etc.)  | OAuth token (Keychain / `~/.claude`) or API key |
+| Auth in sandbox | Token served via one-time file read (gh guard) or Keychain | Copilot auth stored in data dir; third-party keys need `--pass-env` | OAuth stored in `~/.gemini/`; key needs `--pass-env` | OAuth/session data stored in `~/.gemini/*` | Keys need `--pass-env`             | OAuth stored in `~/.claude`/Keychain; keys need `--pass-env` |
+| Config dir      | `~/.copilot` (read/write)           | `~/.config/opencode` (read-only)                                    | `~/.gemini` (read/write)                  | `~/.gemini/config` (read/write)              | `~/.pi` (read/write)                       | `~/.claude` + `~/.claude.json` (read/write)  |
+| Data dir        | `~/Library/Caches/copilot`          | `~/.local/share/opencode` (write, no exec)                          | N/A (in config dir)                       | `~/.gemini/antigravity-cli` (read/write)     | `~/.pi/agent/bin` (read + exec)             | N/A (in config dir)                          |
+| State data dir  | N/A                                 | `~/.local/state/opencode` (write, no exec)                          | N/A                                       | N/A                                          | N/A                                          | N/A                                          |
+| Keychain access | Yes (required for token storage)    | No                                                                  | Yes (extension integrity)                 | Yes (OAuth/keyring flow)                     | No                                          | Yes (macOS OAuth token storage)              |
+| SEA extraction  | Yes (pre-sandbox)                   | No                                                                  | No                                        | No                                           | No                                          | No                                           |
+| Env isolation   | `GH_TOKEN` not injected (one-time file); `COPILOT_*` passed | `GH_TOKEN`, `COPILOT_*` suppressed                                  | `GH_TOKEN`, `COPILOT_*` suppressed        | `GH_TOKEN`, `COPILOT_*` suppressed           | `GH_TOKEN`, `COPILOT_*` suppressed          | `GH_TOKEN`, `COPILOT_*` suppressed; `DISABLE_AUTOUPDATER=1` injected |
+| Auto-detected   | Yes (priority 1)                    | Yes (priority 2)                                                    | Yes (priority 3)                          | Yes (priority 4)                             | No (explicit only — name collision risk)    | No (explicit only)                           |
 
 ### OpenCode-specific security notes
 
@@ -48,6 +48,17 @@ cplt sandboxes AI coding agents — currently **GitHub Copilot CLI**, **[OpenCod
 - **Managed binaries have exec**: `~/.pi/agent/bin/` (bundled `fd`, `rg`) has process-exec permission with an explicit write deny (prevents write+exec persistence even though the parent `~/.pi/` is writable).
 - **Copilot env vars isolated**: `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_*` are suppressed for Pi.
 
+### Claude Code-specific security notes
+
+- **Not auto-detected**: select explicitly via `--agent claude` (aliases `cc`, `claude-code`) or `sandbox.agent = "claude"` in config.
+- **Subscription auth works out of the box**: the OAuth token lives in `~/.claude/.credentials.json` (Linux) or the macOS login Keychain ("Claude Code-credentials"). Both are exposed to the sandbox, so the subscription flow needs no env var. This grants the sandboxed agent its own credentials — an inherent trade-off, same as Copilot's Keychain access.
+- **API keys are opt-in**: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), and Bedrock/Vertex routing vars (`CLAUDE_CODE_USE_BEDROCK`, `AWS_BEARER_TOKEN_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`) are never passed by default — use `--pass-env`. Because subscription OAuth works without any env var, cplt does **not** emit the "needs auth" warning for Claude Code.
+- **Config dirs are read/write**: `~/.claude/` (sessions, projects, history, settings, credentials) and the top-level `~/.claude.json`.
+- **Host-persistence guard**: within the writable config dir, `statusline.sh` and `plugins/` are explicitly write-denied. These auto-execute the next time `claude` runs *outside* the sandbox, so a compromised agent could otherwise plant code that escapes the sandbox via the next launch. `settings.json`, `commands/`, `agents/`, and `skills/` stay writable — Claude legitimately authors them and they require explicit user invocation rather than auto-firing. **macOS-only**: like `DENIED_HOME_SUBPATHS`, Landlock cannot deny a subpath inside an allowed directory, so on Linux these remain writable (the residual `mcpServers` risk in `~/.claude.json` is also unenforceable there). Treat write access to a relocated `CLAUDE_CONFIG_DIR` the same way.
+- **`CLAUDE_CONFIG_DIR` is supported**: it is on the env allowlist and, when set, `Agent::Claude.config_dirs()` grants that directory in place of `~/.claude`. Both halves are required — granting the path without passing the variable (or vice versa) would break auth/config inside the sandbox.
+- **Auto-update disabled**: `DISABLE_AUTOUPDATER=1` is injected. Claude Code has no `--no-auto-update` flag, and a self-update inside the sandbox is a persistence vector that would also fail against read-only install paths.
+- **Copilot env vars isolated**: `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_*` are suppressed for Claude Code.
+
 ## Threat Model
 
 cplt assumes the sandboxed agent is **untrusted** — executing arbitrary code suggestions on your machine. The threat model covers:
@@ -74,26 +85,93 @@ cplt assumes the sandboxed agent is **untrusted** — executing arbitrary code s
 | **Process-group escape** | Kill parent, children continue unsandboxed | Signal forwarding (SIGTERM, SIGHUP) |
 | **Env var credential theft** | Read `AWS_SECRET_ACCESS_KEY` from env | `env_clear()` + safe allowlist |
 | **Persistence via native modules** | Replace `keytar.node` with malware | Deny writes to `~/.copilot/pkg` |
-| **Git hook injection** | Write post-checkout hook that runs outside sandbox | Seatbelt deny rules (macOS); env hardening `GIT_CONFIG_NOSYSTEM` + proxy exfiltration blocking (Linux — project-internal `.git/hooks` is writable) |
-| **Git config hijacking** | Set `core.hooksPath=/tmp/evil` or URL redirect | Seatbelt deny rules (macOS); env hardening (Linux — `.git/config` writable within project, but proxy blocks redirected fetches) |
-| **Submodule supply chain** | Modify `.gitmodules` to point to malicious repo | Seatbelt deny rules (macOS); proxy domain filtering (Linux — `.gitmodules` writable within project) |
+| **Git hook injection** | Write post-checkout hook that runs outside sandbox | Seatbelt write-deny (macOS); **Landlock leaves project `.git/hooks` writable** — env hardening does NOT stop a planted hook running unsandboxed on the next `git` run; the *direct* file-planting vector is mitigated when Bubblewrap re-binds `.git/hooks` read-only (Linux). **Residual:** `.git/config` stays writable, so `core.hooksPath` can still redirect hooks to a writable dir — a partial, not complete, mitigation |
+| **Git config hijacking** | Set `core.hooksPath=/tmp/evil` or URL redirect | Seatbelt write-deny (macOS); **Linux leaves `.git/config` writable** — Bubblewrap deliberately does NOT re-bind it read-only (that would break legit `git config user.email/name`, `git remote add`, `git push -u`, and risk a stale `.git/config.lock` blocking the user's next out-of-sandbox git). The injected `GIT_CONFIG_*` overrides constrain config resolution for in-sandbox git runs, and the proxy blocks redirected fetches (Linux) |
+| **Submodule supply chain** | Modify `.gitmodules` to point to malicious repo | Seatbelt write-deny (macOS); **Linux leaves `.gitmodules` writable** — Bubblewrap deliberately does NOT re-bind it read-only (`git submodule add` writes it); proxy domain filtering limits reachable clone targets (Linux) |
 | **Syscall abuse** | `ptrace`, `mount`, `kexec_load` | seccomp-BPF filter (Linux) |
 
 ### Platform enforcement comparison
 
-| Protection | macOS (Seatbelt) | Linux (Landlock + seccomp) |
-|---|---|---|
-| Credential files (~/.ssh, ~/.aws) | ✅ Kernel deny | ✅ Not in ruleset (deny-by-default) |
-| Project .env file read/write/delete | ✅ Kernel deny | ⚠️ Proxy blocks exfiltration |
-| .git/hooks write in project | ✅ Kernel deny | ⚠️ Env hardening (GIT_CONFIG_NOSYSTEM) |
-| .git/config write in project | ✅ Kernel deny | ⚠️ Env hardening + proxy |
-| Network: outbound port filtering | ✅ Kernel (all versions) | ✅ Kernel (6.7+) / ⚠️ Proxy only (<6.7) |
-| Network: localhost isolation | ✅ Kernel deny | ⚠️ Proxy domain filtering |
-| Exec from /tmp | ✅ Kernel deny | ✅ Landlock deny |
-| Dangerous syscalls | N/A (Seatbelt covers) | ✅ seccomp-BPF |
-| --deny-path | ✅ Kernel deny | ❌ No effect (warned) |
+| Protection | macOS (Seatbelt) | Linux (Landlock + seccomp) | Linux (+ Bubblewrap) |
+|---|---|---|---|
+| Credential files (~/.ssh, ~/.aws) | ✅ Kernel deny | ✅ Not in ruleset (deny-by-default) | ✅ Landlock (deny-by-default) |
+| Project .env file read/write/delete | ✅ Kernel deny | ⚠️ Proxy blocks exfiltration | ⚠️ Proxy blocks exfiltration |
+| .git/hooks write in project | ✅ Kernel deny | ❌ Writable (Landlock can't sub-deny; env hardening does NOT block hook planting) | ⚠️ Re-bound read-only (blocks direct file planting; `core.hooksPath` via writable `.git/config` is a residual) |
+| .git/config write in project | ✅ Kernel deny | ❌ Writable (env hardening constrains in-sandbox config resolution only) | ❌ Deliberately writable (read-only would break git config/remote ops + risk stale `.git/config.lock`) |
+| .gitmodules write in project | ✅ Kernel deny | ❌ Writable (Landlock can't sub-deny) | ❌ Deliberately writable (`git submodule add` writes it) |
+| .cplt.toml write in project | ✅ Kernel deny | ❌ Writable (Landlock can't sub-deny) | ✅ Re-bound read-only if present |
+| Network: outbound port filtering | ✅ Kernel (all versions) | ✅ Kernel (6.7+) / ⚠️ Proxy only (<6.7) | ✅ Same as Landlock (no net namespace) |
+| Network: localhost isolation | ✅ Kernel deny | ⚠️ Proxy domain filtering | ⚠️ Proxy domain filtering (no net namespace) |
+| Network: force all egress through proxy (`proxy.forced`, opt-in) | ✅ Kernel pins to `localhost:<proxy_port>` (full) | ⚠️ Kernel blocks direct `:443`; port-based residual `evil.com:<proxy_port>` until [#114](https://github.com/navikt/cplt/issues/114) | ⚠️ Same as Landlock (no net namespace) |
+| Exec from /tmp | ✅ Kernel deny | ✅ Landlock deny | ✅ Landlock deny |
+| Dangerous syscalls | N/A (Seatbelt covers) | ✅ seccomp-BPF | ✅ seccomp-BPF |
+| PID namespace isolation | N/A (not applicable) | ❌ Not available | ✅ Kernel namespace |
+| Mount namespace isolation | N/A (not applicable) | ❌ Not available | ✅ Kernel namespace |
+| User namespace (unprivileged) | N/A (not applicable) | ❌ Not available | ✅ Kernel namespace |
+| --deny-path / deny.paths | ✅ Kernel deny | ❌ No effect (warned) | ✅ Mount-masked (files read as EACCES, dirs appear empty; the real content is unreachable) |
 
 Legend: ✅ = kernel-enforced, ⚠️ = defense-in-depth (proxy/env), ❌ = not available
+
+### Linux namespace isolation (Bubblewrap)
+
+On Linux, cplt can optionally layer **Bubblewrap** (`bwrap`) on top of Landlock + seccomp-BPF. Bubblewrap is used by Flatpak and provides battle-tested, unprivileged namespace setup. It is **defense-in-depth for the Landlock/seccomp layer, not a replacement for it** — Landlock (filesystem/network access control) and seccomp (syscall filtering) remain the enforcing boundary; bwrap adds process, IPC, and hostname isolation plus a private `/tmp` around them.
+
+**What bwrap adds:**
+
+1. **PID namespace** — the agent cannot see or signal host processes. `ps` shows only the agent's own process tree, preventing process enumeration attacks.
+2. **IPC / UTS / cgroup namespaces** — no shared SysV IPC, an isolated hostname, and an isolated cgroup view.
+3. **Mount namespace** — the whole host filesystem is bind-mounted **read-only** (`--ro-bind / /`); write access is granted only at the specific paths carrying a writable Landlock rule (re-bound writable at their real locations). The host root is therefore *enumerable* inside the namespace — the mount namespace only changes the mount topology, it does **not** hide arbitrary files. Confidentiality is Landlock's job (deny-by-default): a path with no read rule is denied by Landlock even though it appears in the mount table.
+4. **Private `/tmp`** — `/tmp` is a fresh, empty `tmpfs` that carries no exec-bearing Landlock rule, so the "no exec from `/tmp`" guarantee holds. The scratch dir (write+exec) is kept at its real path and is never overlaid on `/tmp`; a writable path that legitimately lives under `/tmp` (e.g. a `--project-dir` in `/tmp`) is re-bound *after* the tmpfs so it stays usable.
+5. **User namespace** — unprivileged operation, no root required. The agent maps to the **invoking host UID** (there is no UID-0 mapping) and holds no real capabilities on the host.
+6. **Git-persistence read-only re-bind** — the project's `.git/hooks` and `.cplt.toml` live *inside* the writable project tree, which Landlock cannot carve a sub-deny out of, so on the Landlock-only path they stay writable (a persistence-escape gap vs macOS). When bwrap is active these two pre-existing paths are re-bound **read-only** (`--ro-bind`, emitted after the writable project bind so it shadows it): an agent can no longer plant a `.git/hooks/post-commit` that runs unsandboxed on the next `git` run, nor drop a `.cplt.toml` that relaxes the next session's sandbox. In a git **worktree** the project's `.git` is a gitdir *pointer file* (so `<project>/.git/hooks` does not exist) and the real hooks live under the shared common dir that the sandbox grants write access to, so `<git_common_dir>/hooks` is re-bound **read-only** too — otherwise the worktree persistence vector would be missed. The set is **deliberately narrow**. `.git/config` and `.gitmodules` are **left writable on purpose** — read-only binding them would break common, legitimate in-sandbox git operations (`git config user.email/user.name` identity setup, without which the next `git commit` fails "Please tell me who you are"; plus `git remote add`, `git push -u` upstream tracking, and `git submodule add`, which writes `.gitmodules`) and, because git rewrites config via a `.git/config.lock` + rename, a denied write could leave a **stale `.git/config.lock`** that blocks the user's next out-of-sandbox git. This also matches the git command guard, which explicitly allows `git config user.name`. **Residuals:** (a) because `.git/config` stays writable, an agent can still set `core.hooksPath` to redirect hooks into a writable directory — the `.git/hooks` read-only bind mitigates the *direct* file-planting vector only, not all git-hook persistence; (b) a read-only bind only protects paths that *already exist* at launch (bwrap cannot bind a nonexistent source), so a not-yet-created `.cplt.toml` can still be created; (c) submodule hooks (`.git/modules/<name>/hooks`) are not covered; and (d) this mitigation requires bwrap — the Landlock-only path remains exposed.
+
+Bubblewrap **deliberately does not** create a network namespace (see limitations below), so it is **not a network or confidentiality boundary**.
+
+**Layering — how Landlock + seccomp stay enforced (fail-closed):**
+
+`bwrap` needs `unshare`/`mount`/`pivot_root` to build the namespaces — exactly the syscalls our seccomp filter `EPERM`s, and the bind-mount sources are what a restrictive Landlock domain would block. So Landlock and seccomp are **not** applied to the `bwrap` process; they are applied to the **agent**, inside the namespaces, after bwrap finishes setup:
+
+```text
+cplt ──exec──▶ bwrap (creates namespaces, unrestricted)
+                 └─exec──▶ cplt re-entry helper (in-namespace)
+                             │  applies Landlock + seccomp bound to the
+                             │  inodes visible *inside* the namespaces
+                             └─execve──▶ agent (Landlock + seccomp enforced)
+```
+
+The re-entry helper is this same cplt binary, dispatched by an `.init_array` constructor keyed on the `__CPLT_BWRAP_POLICY_FD` environment variable; the Landlock policy and agent argv arrive over an **inherited pipe** (nothing is written to disk, so the fresh `--tmpfs /tmp` cannot hide it). Because the helper opens its Landlock rule paths *inside* the namespaces, the effective policy is identical to the non-bwrap path. If any step of the helper fails it `_exit(126)`s **before** the agent runs — the agent is never executed unsandboxed. A one-byte confirm pipe lets the parent detect that the inner sandbox was applied; on auto-detect a missing confirmation degrades gracefully to the direct Landlock+seccomp path, while explicit `--use-bubblewrap` treats it as a hard error.
+
+**Activation:**
+
+- **Auto-detect (default):** if `bwrap` is in PATH and can actually create the namespaces (probed by running the real `build_bwrap_args` output against `/bin/true`), it is used automatically. Falls back to Landlock+seccomp otherwise.
+- **Explicit enable:** `--use-bubblewrap` or `sandbox.use_bubblewrap = true` — hard-fails if bwrap is unavailable rather than silently falling back.
+- **Explicit disable:** `--no-bubblewrap` or `sandbox.use_bubblewrap = false` — uses Landlock+seccomp only. If both are given, off wins.
+
+**Graceful degradation:** Bubblewrap requires a kernel with unprivileged user namespaces enabled. On systems without bwrap or namespace support, cplt falls back to Landlock + seccomp-BPF (still providing the full filesystem and syscall isolation — bwrap changes the process/mount topology, not the access-control policy).
+
+**What bwrap does NOT provide:**
+
+- **No network isolation.** There is no network namespace: the host network is shared **by design** so the sandboxed agent can reach cplt's CONNECT proxy on `127.0.0.1`. Outbound control stays with Landlock TCP port rules (ABI v4+) and the proxy — exactly as on the non-bwrap path. Kernel-level network isolation (a private netns with the proxy bridged in) is future work tracked in [issue #114](https://github.com/navikt/cplt/issues/114).
+- **No filesystem confidentiality from the mount namespace.** The full host filesystem is enumerable read-only; Landlock, not the mount namespace, is what denies reads.
+- **No UID remapping.** The host UID is visible inside the user namespace (asserted by an integration test); there is no root/UID-0 illusion.
+
+**Security model summary:** the layers, honestly attributed —
+- Filesystem: **Landlock** (deny-by-default) is the access control; the mount namespace only makes the host root read-only and provides a private `/tmp`.
+- Network: **proxy** (domain filtering) + **Landlock** port filtering (6.7+). Bubblewrap adds nothing here.
+- Syscalls: **seccomp-BPF** (ptrace, mount, kexec_load, unshare, … blocked), applied to the agent inside the namespaces.
+- Processes: **PID namespace** (host process tree invisible), plus IPC/UTS/cgroup isolation.
+
+**Installation:**
+```bash
+# Debian/Ubuntu
+sudo apt install bubblewrap
+
+# Fedora/RHEL
+sudo dnf install bubblewrap
+
+# Arch
+sudo pacman -S bubblewrap
+```
 
 ### Out of scope
 
@@ -101,13 +179,13 @@ Legend: ✅ = kernel-enforced, ⚠️ = defense-in-depth (proxy/env), ❌ = not 
 - **Kernel exploits** — we rely on Apple's Seatbelt (macOS) and Landlock/seccomp (Linux) enforcement being correct
 - **Keychain isolation** (macOS) — Copilot requires Keychain access for auth; this is an accepted trade-off. `mach-lookup` is blanket because Node.js needs it for DNS, Security framework, and system services. The **clipboard** (`com.apple.pasteboard`) is reachable via the same blanket allow; use `--deny-clipboard` to add a targeted deny that blocks only the pasteboard service while leaving all others intact.
 - **sandbox-exec deprecation** (macOS) — Apple marks it deprecated but has not removed it; Chromium and VS Code still use it
-- **Landlock subpath limitations** (Linux) — Landlock cannot deny access to subpaths within allowed directories. If a parent directory is allowed, all children are allowed. This means certain fine-grained macOS rules (e.g., deny `.config/gh/extensions` while allowing `.config/gh/hosts.yml`) cannot be replicated on Linux.
+- **Landlock subpath limitations** (Linux) — Landlock cannot deny access to subpaths within allowed directories. If a parent directory is allowed, all children are allowed. This means certain fine-grained macOS rules (e.g., deny `.config/gh/extensions` while allowing `.config/gh/hosts.yml`) cannot be replicated on Linux. When Bubblewrap is active, user deny paths (`--deny-path` / `deny.paths`) ARE enforced despite this, via mount masks (see the platform comparison table); the built-in fine-grained rules remain macOS-only.
 - **Code quality** — the sandbox cannot judge whether code written by Copilot contains backdoors; that's a code review problem
 - **`~/.config/gh/hosts.yml` token** — contains the user's GitHub OAuth token. Copilot needs *a* GitHub token to function (via env var or this file). The token is readable inside the sandbox. If this is a concern, set `GH_TOKEN` env var (passes through allowlist) and add `--deny-path ~/.config/gh` to block the file.
 - **Interpreter-based temp execution** — the sandbox blocks *direct* exec from `/tmp` (Mach-O/ELF binaries, dlopen), but cannot block `bash /tmp/evil.sh` or `node /tmp/evil.js` because the exec target is the interpreter (`/bin/bash`, `/usr/bin/node`), not the script file. Sandboxing interpreters would break Copilot.
 - **`.vscode/` project configs** — the agent can write `.vscode/tasks.json`, `launch.json`, and `settings.json` which VS Code may auto-execute outside the sandbox. This is an IDE trust boundary issue, not a sandbox scope issue. Mitigation: review `.vscode/` changes in `git diff` before committing; set `"task.autoRunTasks": "off"` in VS Code.
-- **Write+exec in home cache dirs** — `~/.gradle`, `~/.m2`, `~/Library/pnpm` (macOS) / `~/.local/share/pnpm` (Linux) have both write and exec permissions. Build tools need write for dependency downloads and exec for build plugins. A rogue agent could write a malicious JAR to `~/.m2` or a Gradle plugin to `~/.gradle`, but the executed code would still be sandboxed. `~/Library/Caches` (macOS) is broadly allowed for dev tool caches (go-build, Homebrew, pip, etc.), but browser and app caches (Chrome, Firefox, Discord, etc.) are denied via regex prefix rules — no allowlist maintenance needed for new dev tools. `--allow-cache-exec <SUBDIR>` opts into the same write+exec trade-off for the named subdir (e.g. `ms-playwright`, `pnpm/dlx`): a rogue agent could write a binary there and execute it, but execution remains sandboxed. Prefer `--allow-cache-exec <SUBDIR>` over `--allow-cache-exec-any`, which opens the entire `~/Library/Caches` tree.
-- **Playwright Chromium runtime** (macOS, `allow_cache_exec = ["ms-playwright"]`) — when browser testing is enabled, the sandbox grants elevated system permissions beyond the normal `process-exec` and `file-map-executable` rules: `(allow syscall*)` (all syscalls including Mach traps — Chromium uses undocumented traps that vary by macOS version and cannot be individually enumerated in a stable allowlist), `(allow system-socket (socket-domain AF_UNIX))` (Unix domain sockets for IPC between browser, renderer, and GPU processes), `(allow iokit-open-user-client)` (GPU capability probing — unscoped because IOKit class names are hardware-dependent), and `(allow mach-register)` scoped to `^org\.chromium\..+$` (Crashpad and inter-process IPC — anchored with `$` and requires at least one character after the prefix). Unix socket operations for Chrome's `SingletonSocket` use `[^/]+/[^/]+` for the `var/folders` path segments to prevent matching across directory boundaries. All filesystem, network, and credential denies remain enforced independently. These rules activate when `allow_cache_exec` contains `"ms-playwright"` or any subpath like `"ms-playwright/chromium-1217"` (first path component match) — `allow_cache_exec_any` does not trigger them. Without these rules, `chrome-headless-shell` segfaults (`SEGV_ACCERR`) during browser initialization. **Linux parity**: Landlock + seccomp-bpf may need corresponding relaxation if Playwright support is extended to Linux sandboxing (seccomp would need to allow the same Mach-trap-equivalent syscalls that Chromium requires).
+- **Write+exec in home cache dirs** — `~/.gradle`, `~/.m2`, `~/Library/pnpm` (macOS) / `~/.local/share/pnpm` (Linux) have both write and exec permissions. Build tools need write for dependency downloads and exec for build plugins. A rogue agent could write a malicious JAR to `~/.m2` or a Gradle plugin to `~/.gradle`, but the executed code would still be sandboxed. `~/Library/Caches` (macOS) is broadly allowed for dev tool caches (go-build, Homebrew, pip, etc.), but browser and app caches (Chrome, Firefox, Discord, etc.) are denied via regex prefix rules — no allowlist maintenance needed for new dev tools. `--allow-cache-exec <SUBDIR>` opts into the same write+exec trade-off for the named subdir (e.g. `ms-playwright`, `pnpm/dlx`) under `~/Library/Caches` (macOS) or `~/.cache` (Linux): a rogue agent could write a binary there and execute it, but execution remains sandboxed. On Linux the subdir is validated to be a traversal-free relative path before a Landlock execute rule is granted, so a crafted value like `../../bin` cannot escape the cache dir. Prefer `--allow-cache-exec <SUBDIR>` over `--allow-cache-exec-any`, which opens the entire cache tree.
+- **Playwright Chromium runtime** (macOS, `allow_cache_exec = ["ms-playwright"]`) — when browser testing is enabled, the sandbox grants elevated system permissions beyond the normal `process-exec` and `file-map-executable` rules: `(allow syscall*)` (all syscalls including Mach traps — Chromium uses undocumented traps that vary by macOS version and cannot be individually enumerated in a stable allowlist), `(allow system-socket (socket-domain AF_UNIX))` (Unix domain sockets for IPC between browser, renderer, and GPU processes), `(allow iokit-open-user-client)` (GPU capability probing — unscoped because IOKit class names are hardware-dependent), and `(allow mach-register)` scoped to `^org\.chromium\..+$` (Crashpad and inter-process IPC — anchored with `$` and requires at least one character after the prefix). Unix socket operations for Chrome's `SingletonSocket` use `[^/]+/[^/]+` for the `var/folders` path segments to prevent matching across directory boundaries. All filesystem, network, and credential denies remain enforced independently. These rules activate when `allow_cache_exec` contains `"ms-playwright"` or any subpath like `"ms-playwright/chromium-1217"` (first path component match) — `allow_cache_exec_any` does not trigger them. Without these rules, `chrome-headless-shell` segfaults (`SEGV_ACCERR`) during browser initialization. **Linux:** `--allow-cache-exec ms-playwright` now grants Landlock execute on `~/.cache/ms-playwright` (the XDG equivalent), so the browser binary can run. The macOS Seatbelt/Mach permissions above have no Linux analogue. The remaining difference is Chromium's *own* sandbox: on Linux it builds a setuid-less sandbox using user namespaces (`unshare`/`setns`/`clone` with `CLONE_NEW*`), but cplt's seccomp-bpf filter denies `unshare`/`setns` with `EPERM` (user-namespace creation is a sandbox-escape primitive — see "Defense layers"). cplt deliberately does **not** relax the seccomp filter for browser testing. Instead, run Chromium with its own sandbox disabled (`--no-sandbox`, or Playwright `chromiumSandbox: false`): cplt's Landlock + seccomp is the enforcing boundary, so Chromium's nested sandbox is redundant inside it. `/dev/shm` is already allowed, so `--disable-dev-shm-usage` is not required.
 - **Project build scripts** — the agent can modify `Makefile`, `package.json` scripts, `build.gradle`, `.github/workflows/`, etc. These are legitimate Copilot targets and cannot be blocked. The risk is mitigated by code review (git diff) before running builds or committing.
 - **POSIX shared memory** (macOS) — `ipc-posix-shm-*` is allowed because Node.js needs it for DNS and system queries. An agent could theoretically use SHM as an IPC channel to processes outside the sandbox, but this requires a cooperating process already running on the machine.
 - **DNS tunneling** — DNS queries are unrestricted on both platforms. Bandwidth is ~15 KB/s max, requires attacker-controlled authoritative DNS, and is detectable with network monitoring.
@@ -197,7 +275,24 @@ A curated blocklist of these domains is included in [`blocked-domains.txt`](bloc
 
 **`~/.config/gh/hosts.yml` is readable.** When gh guard is enabled, Copilot gets its token via a one-time cached file (deleted after first read). When gh guard is disabled, `gh auth token` is available inside the sandbox. This file contains a GitHub OAuth token. Only `hosts.yml` and `config.yml` are readable (not the entire `.config/gh` directory). With outbound port 443 allowed, a compromised agent could theoretically exfiltrate this token. However, the token grants access to GitHub — which Copilot is already connected to. Users who want to mitigate this can use `--deny-path ~/.config/gh` (Copilot will fall back to Keychain auth).
 
+**`block_auth_token` is best-effort, not a same-UID boundary.** When gh guard is enabled with `block_auth_token` (opt-in), cplt withholds `GH_TOKEN` from the environment and instead caches the token to `$SCRATCH/.gh-token` (mode `0600`), serving it once via the `gh` wrapper's `gh auth token` callback and deleting the file after the first read. This genuinely prevents the token from appearing as an inherited env var in every child's `/proc/*/environ`, and the one-time deletion narrows the file's exposure window. It does **not** make the token confidential against an adversarial agent: the scratch dir *is* the agent's `TMPDIR`, and the `gh` wrapper runs as the agent's own UID inside the sandbox, so anything the wrapper can read the agent can read at the same UID. A same-UID `deny` rule is therefore illusory (and would break the legitimate wrapper read, which happens inside the sandbox), so cplt does not add one. A determined agent that `cat`s `$TMPDIR/.gh-token` before the legitimate consumer still obtains the token. Treat `block_auth_token` as reducing accidental/env-based leakage, not as a boundary against a hostile agent — the token grants access to GitHub, which Copilot is connected to anyway.
+
 *Possible mitigation:* A repo-scoped MCP proxy or fine-grained PAT that limits token scope to the current repository only. See issue #4 for investigation.
+
+**The gh/git guards are a best-effort command filter, not a kernel boundary.** The "gh guard" and "git guard" rows in the threat-model table above describe command-level interception, and three properties bound what they can promise:
+
+- **Opt-in.** Both guards default to `enabled = false` (soft rollout). Out of the box cplt performs **no** gh/git command filtering — the fail-closed posture (block mode, default-deny unknown subcommands, scope check, `block_auth_token`, `allow_api_write=false`) only takes effect once an operator sets `gh_guard.enabled = true` / `git_guard.enabled = true` (or passes the equivalent flags). A user who assumes "cplt guards git" without opting in gets nothing.
+- **PATH-shim enforcement.** The guards work by writing `gh`/`git` shims into a scratch `bin/` dir and prepending it to `PATH`; the shim calls back into cplt for a policy decision before `exec`ing the real binary. The real `/usr/bin/git` and `/usr/bin/gh` are untouched, so any agent that invokes the binary by **absolute path** (`/usr/bin/git push`), **escapes the alias** (`\git`, `env git`), **resets `PATH`**, or **shells out from another runtime** (`subprocess.run(["/usr/bin/git", "push"])`) bypasses the guard entirely. Command classification (force-push detection, scope checks, `gh auth token` blocking, DELETE blocking) therefore only constrains a *cooperative* agent that goes through the shim — it is not a boundary against an adversarial one.
+- **Repository scope is pinned at sandbox startup.** Before the agent starts, cplt
+  invokes the pre-resolved Git binary and reads only the project root's local
+  `remote.origin.url`, with config includes and inherited `GIT_*` variables disabled.
+  The verified scope is baked into the shim. Successful checks set a host-qualified
+  `GH_REPO`, clear `GH_HOST`, and reject conflicting hostname flags before executing
+  `gh`; failure to determine startup scope blocks the command. Runtime working
+  directories, nested repositories, mutable Git configuration, and environment
+  overrides therefore cannot retarget the check.
+
+The guards raise the bar against accidental and prompt-injected-but-cooperative misuse; they are not a substitute for the kernel-enforced filesystem/exec isolation that does hold against an adversarial agent. On the *network* side, proxy-forced mode (issues #53 / #117) is the kernel-backed complement: it forces all egress through the cplt proxy at the packet level rather than via tamperable `HTTPS_PROXY` env vars, so a bypassed `git push` / `gh api` write still has to traverse the proxy. Command-level intent (e.g. `GET` vs `DELETE` to `api.github.com`) remains invisible to a CONNECT proxy, so the guards and the proxy cover different layers.
 
 **DNS tunneling** is the one channel we cannot inspect. However:
 - Bandwidth is ~15 KB/s at best (encoding overhead in subdomain labels)
@@ -230,13 +325,23 @@ By default, `cplt` clears the child process environment and re-adds only safe va
 **How it works:**
 1. `cmd.env_clear()` removes all environment variables
 2. Variables matching `ENV_ALLOWLIST` (49 safe vars) are re-added from the parent process
-3. Variables matching `ENV_PREFIX_ALLOWLIST` (8 prefixes: `LC_*`, `COPILOT_*`, `COREPACK_*`, `MISE_*`, `NVM_*`, `PYENV_*`, `SDKMAN_*`, `YARN_*`) are re-added
+3. Variables matching `ENV_PREFIX_ALLOWLIST` (9 prefixes: `LC_*`, `COPILOT_*`, `COREPACK_*`, `MISE_*`, `NVM_*`, `PYENV_*`, `SDKMAN_*`, `YARN_*`, `OTEL_*`) are re-added
 4. `--pass-env VAR` adds explicit vars (repeatable)
 5. `ENV_ALWAYS_DENY` vars (`NO_COLOR`, `FORCE_COLOR`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`) are always stripped
 
 **Deliberately allowed:** `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_GITHUB_TOKEN` — Copilot needs a GitHub token to function. This is an accepted trade-off.
 
+**OpenTelemetry (`OTEL_*`):** OTel configuration vars (e.g. `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) are allowed via the `OTEL_` prefix. `OTEL_EXPORTER_OTLP_HEADERS` may carry opt-in auth headers (e.g. `Authorization=Bearer <token>`) — this is an accepted trade-off in the same class as `GH_TOKEN`, only present when the user has configured an exporter. The `is_secret_suffix` deny-list still strips any `OTEL_*_TOKEN` / `_AUTH` / `_SECRET` / `_KEY` / `_PASSWORD` / `_CREDENTIALS` vars.
+
 **Deliberately blocked:** `AWS_*`, `AZURE_*`, `NPM_TOKEN`, `DATABASE_URL`, `VAULT_TOKEN`, `SSH_AUTH_SOCK`, Docker vars, CI tokens.
+
+**Git configuration:** `~/.gitconfig`, `~/.gitconfig.local`, and
+`~/.gitignore_global` are exact read-only exceptions so normal Git and `gh`
+workflows can load conventional user configuration. The standard XDG Git config
+is also read-only (the `~/.config/git` directory on Linux because Landlock rules
+are recursive). Other include files remain blocked unless explicitly allowed.
+These files should not contain plaintext credentials; credential directories and
+SSH/GPG private keys remain denied.
 
 **Escape hatch:** `--inherit-env` disables sanitization and inherits all env vars (still strips `ENV_ALWAYS_DENY`). This is dangerous and should only be used for debugging.
 
@@ -308,7 +413,8 @@ The primary defense is Apple's mandatory access control framework, enforced in t
 (allow file-read/write /private/tmp)    ← Temp file access
 (deny process-exec /private/tmp)        ← But no executing from tmp!
 (allow unix-socket .java_pid*)          ← JVM Attach API only (--allow-jvm-attach, regex-restricted)
-(deny  unix-socket /tmp/*)              ← All other unix sockets blocked (SSH agent, etc.)
+(allow unix-socket MSBuild<pid>)        ← MSBuild worker-node IPC only (--allow-msbuild, regex-restricted)
+(deny  unix-socket /tmp/*)              ← All other unix sockets blocked (SSH agent, MSBuild Server, etc.)
 (deny file-* ~/.ssh, ~/.aws, ...)       ← Sensitive dirs blocked
 (deny network-outbound (remote tcp))    ← Block all outbound TCP by default
 (allow network-outbound *:443)           ← Then allow HTTPS port only (use --allow-port for extras)
@@ -318,7 +424,7 @@ The primary defense is Apple's mandatory access control framework, enforced in t
 ;; Java IPv4-mapped issue solved by -Djava.net.preferIPv4Stack=true in JAVA_TOOL_OPTIONS
 ```
 
-> **Network note:** Outbound TCP is restricted to port 443 by default. SSH agent access (unix sockets) is blocked. JVM Attach API sockets (`/tmp/.java_pid*`) are available via `--allow-jvm-attach` (opt-in, regex-restricted to `.java_pid<PID>` only) — all other unix sockets in `/tmp` remain blocked. Localhost outbound is blocked to prevent SSRF. Use `--allow-port` for additional ports. SBPL does not support domain-based rules — filesystem isolation is the primary security control.
+> **Network note:** Outbound TCP is restricted to port 443 by default. SSH agent access (unix sockets) is blocked. JVM Attach API sockets (`/tmp/.java_pid*`) are available via `--allow-jvm-attach` (opt-in, regex-restricted to `.java_pid<PID>` only) — all other unix sockets in `/tmp` remain blocked. MSBuild worker-node IPC sockets (`/tmp/MSBuild<PID>`) are available via `--allow-msbuild` (opt-in, regex-restricted to `MSBuild<PID>` only); this does NOT allow the persistent MSBuild Server, whose socket is named `MSBuildServer-<hash>` and is never matched by the regex — cplt also unconditionally sets `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1` so that server is never started or reused, including one started outside the sandbox. Localhost outbound is blocked to prevent SSRF. Use `--allow-port` for additional ports. SBPL does not support domain-based rules — filesystem isolation is the primary security control.
 
 **Key design decision**: Deny rules are placed AFTER allow rules. In Seatbelt's evaluation model with `(deny default)`, more-specific rules override broader ones, and later rules take precedence for equal specificity. This means our deny rules for `~/.ssh` correctly override the broader temp/system allows.
 
@@ -339,13 +445,19 @@ Directories explicitly allowed (read-only):
 
 - `~/.config/gh` — GitHub CLI credentials (Copilot spawns `gh auth token`; see [Honest gaps](#honest-gaps))
 
-Files always denied:
+Files always denied (hard blocks):
 
 - `~/.netrc` — HTTP credentials
-- `~/.npmrc` — npm registry tokens
 - `~/.pypirc` — PyPI credentials
 - `~/.gem/credentials` — RubyGems credentials
 - `~/.vault-token` — HashiCorp Vault
+
+Files denied by default (overridable via `--allow-read` for private registries):
+
+- `~/.npmrc` — npm registry configuration
+
+#### Symlink attack protection
+SBPL (macOS Seatbelt) resolves symlink targets at the kernel VFS layer during path evaluation. To verify this behavior, cplt includes integration tests demonstrating that attempts to read a denied file (such as `.env`) via a symlink with an innocuous name are successfully blocked by the kernel.
 
 #### Tool directory permissions
 
@@ -389,6 +501,23 @@ The proxy handles CONNECT tunnels only (non-CONNECT returns 405). Each TCP conne
 - **Binding:** `127.0.0.1` only — not reachable from the network
 - **Invalid UTF-8:** Replaced with U+FFFD via `from_utf8_lossy`, which won't match any domain — fail-safe
 - **Relay timeout:** 60-second read timeout on both directions prevents idle connection resource exhaustion
+
+#### Proxy-forced mode (#53)
+
+By default the proxy is **advisory at the kernel level**: the sandbox allows outbound TCP to `*:443`, and traffic reaches the proxy only because cplt injects `HTTP_PROXY`/`HTTPS_PROXY`/`NODE_USE_ENV_PROXY=1`. A raw socket, or an agent that runs `env -u HTTPS_PROXY -u HTTP_PROXY …`, can still reach any host on `:443` **without** traversing the proxy — bypassing all domain filtering.
+
+Proxy-forced mode restricts **kernel-level egress to the proxy port only**, so the proxy becomes the sole sanctioned path off the machine. It is **opt-in and off by default** (flipping it to the default is tracked in [#71](https://github.com/navikt/cplt/issues/71)). When enabled:
+
+- **The proxy is mandatory.** It is forced on. If it was explicitly disabled (`--no-proxy` / `proxy.enabled = false`) the launch is a conflict and cplt **errors out** rather than silently choosing a side.
+- **Fail-closed:** if the mandatory proxy cannot bind/start, cplt **refuses to launch the agent** — it never falls back to open networking.
+- **Domain filtering is unchanged.** Proxy-forced only changes which port the kernel permits; the proxy still enforces `allowed_domains` / `blocked_domains` on everything it carries. Pairing proxy-forced with an allowlist gives "only these domains, with no way around the proxy" (a default per-agent allowlist is tracked in [#52](https://github.com/navikt/cplt/issues/52)).
+
+**Platform asymmetry — enforcement is not equal:**
+
+- **macOS (Seatbelt):** the SBPL profile replaces the `*:443` allow with `localhost:<proxy_port>` only. Seatbelt *can* pin to localhost, so there is **no residual** — no direct-network path exists and the `env -u HTTPS_PROXY` / raw-socket bypass is fully closed.
+- **Linux (Landlock):** Landlock drops the `:443` rule and allows only the proxy port. This blocks direct `:443` to any host and forces HTTPS through the proxy — but Landlock is **port-based and cannot pin to localhost**, so a narrow `evil.com:<proxy_port>` channel remains reachable if a remote host answers on that exact port. This is "no direct `:443` bypass," **not** "no egress except the proxy." Closing the residual requires a network namespace and is tracked in [#114](https://github.com/navikt/cplt/issues/114).
+
+> **Escape-hatch caveat:** `--allow-port <PORT>` still opens a **direct** kernel egress channel on that port that does not pass through the proxy (on both platforms). Using it under proxy-forced reopens exactly the kind of unfiltered bypass this mode exists to close.
 
 ### Layer 1L: Landlock + seccomp Kernel Sandbox (Linux)
 
@@ -474,6 +603,7 @@ Linux-specific tool directories use XDG-style paths:
 3. **No auth integration**: Linux v1 supports env token + `gh auth` only (no D-Bus/Secret Service).
 4. **Copilot extraction**: The macOS SEA extraction path is unknown on Linux — `ensure_copilot_extracted()` is skipped.
 5. **No localhost isolation at kernel level**: Landlock network rules are port-based only — they cannot distinguish `localhost:443` from `remote:443`. On macOS, Seatbelt blocks localhost outbound separately. On Linux, use `--with-proxy` for localhost SSRF protection (the proxy resolves DNS and blocks private IPs).
+6. **`--allow-localhost-any` disables ALL kernel network restriction on Linux**: because Landlock is port-based and cannot express "any localhost port but no remote host", opening all localhost ports requires dropping *every* Landlock TCP-connect rule. The result is unrestricted outbound TCP at the kernel level — an agent can raw-socket to any remote `host:port` and exfiltrate directly, not just reach localhost. macOS (Seatbelt) still pins `localhost:*` and is unaffected. cplt emits a prominent warning when this flag is set on Linux. **Prefer `--proxy-forced`** (which supersedes `allow_localhost_any` — see [Proxy-forced mode](#proxy-forced-mode-53)) or scope to specific ports with `--allow-localhost <PORT>`, which keeps kernel connect-restriction on.
 
 The proxy provides:
 
@@ -584,8 +714,8 @@ Repository maintainers can commit a `.cplt.toml` to configure sandbox settings f
 #### Trust store integrity
 
 - Trust entries are stored in `~/.config/cplt/trust/` — protected from the sandbox (the agent cannot self-approve).
-- Each entry is keyed by a SHA-256 fingerprint of the canonical repo path + normalized remote URL.
-- Remote URLs are normalized (SSH/HTTPS variants, credentials stripped, ports removed) so the same repo accessed via different URLs shares one trust entry.
+- Each entry's **filename** is a SHA-256 fingerprint of the normalized git remote URL (or the canonicalized project path when there is no remote). Remote URLs are normalized (SSH/HTTPS variants, credentials stripped, ports removed) so the same repo accessed via different URLs shares one trust entry.
+- **The remote URL is not an authenticity signal.** It is attacker-controllable: a malicious repo can `git remote set-url origin <victim>` and copy the victim's approved `[propose]` block verbatim (so the content hash also matches) to look up the victim's trust entry and inherit its approved permissions — a confused-deputy escalation. To defeat this, every approval is **also bound to the absolute local checkout path** it was granted at (`repo.path`). Before applying a trust entry, cplt requires the current project directory to match that recorded path (canonicalized); a matching fingerprint presented from a *different* path is **not** auto-trusted and triggers a re-approval prompt. An attacker cannot satisfy this without already controlling the victim's exact on-disk location. Legacy entries with no recorded path are treated as unmatched (one-time re-approval).
 - Trust writes are atomic (temp file + rename) to prevent corruption from interrupted writes.
 
 #### Threat scenarios
@@ -598,6 +728,7 @@ Repository maintainers can commit a `.cplt.toml` to configure sandbox settings f
 | `.cplt.toml` blocks critical env vars via `[deny].env` | `[deny]` can only tighten — removing env vars reduces attack surface |
 | Path traversal in deny/allow paths | `..` components rejected at parse time |
 | Agent self-approves via trust store | Trust dir (`~/.config/cplt/trust/`) is outside the sandbox |
+| Origin-URL spoof to inherit a victim's approval (`git remote set-url origin <victim>` + copy `[propose]`) | Approvals are bound to the local checkout path; a match from a different path is not auto-trusted (re-approval required) |
 
 ### GPG Signing Risk Analysis (`--allow-gpg-signing`)
 
@@ -666,6 +797,7 @@ The only viable options are `(allow network-outbound (remote tcp))` (allow all) 
 - **Outbound TCP is allowed** in the sandbox profile, restricted to port 443 (+ `--allow-port`)
 - **Filesystem isolation is the primary security control** — credentials are kernel-blocked regardless of network policy
 - **The proxy** (when enabled) provides connection logging, domain blocking, port enforcement, and DNS rebinding protection for all traffic including Copilot
+- **By default the proxy is not mandatory** — because `*:443` is kernel-allowed, a raw socket or `env -u HTTPS_PROXY` can reach the network without traversing the proxy. Opt into **proxy-forced mode** (`--proxy-forced` / `proxy.forced = true`, #53) to restrict kernel egress to the proxy port and close that bypass. Enforcement is asymmetric: macOS pins to `localhost:<proxy_port>` (full, no residual); Linux blocks direct `:443` but is port-based, so a narrow `evil.com:<proxy_port>` residual remains until [#114](https://github.com/navikt/cplt/issues/114). See [Layer 2 → Proxy-forced mode](#proxy-forced-mode-53)
 
 ### Self-Update Security (`cplt update`)
 
@@ -741,7 +873,7 @@ These invoke `sandbox-exec` with real Seatbelt profiles and verify **kernel-leve
 |---|---|---|
 | File access | 5 | Project read/write, copilot config, temp write, process execution |
 | Sensitive dir blocks | 4 | `~/.ssh`, `~/.aws`, `~/.docker`, `~/.kube` blocked |
-| Network | 6 | Outbound blocked, JVM Attach socket allowed, SSH agent blocked, `/tmp` sockets blocked, localhost TCP bind on all interfaces (SBPL "localhost" doesn't match Java mapped addresses), `--allow-localhost-any` + `--allow-jvm-attach` opens all outbound TCP |
+| Network | 6 | Outbound blocked, JVM Attach socket allowed, MSBuild worker-node socket allowed (persistent MSBuild Server socket stays blocked), SSH agent blocked, `/tmp` sockets blocked, localhost TCP bind on all interfaces (SBPL "localhost" doesn't match Java mapped addresses), `--allow-localhost-any` + `--allow-jvm-attach` opens all outbound TCP |
 | Binary CLI | 4 | Version, help, root/home dir rejection |
 | Tool dir permissions | 15 | Each HOME_TOOL_DIR has correct exec/map-exec/write at kernel level |
 | GPG signing | 4 | Default blocks `~/.gnupg`, flag allows pubring read, private keys stay denied, writes stay denied |

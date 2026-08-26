@@ -46,9 +46,18 @@ pub fn default_config_contents() -> String {
 # Disable with --no-proxy or set enabled = false below.
 [proxy]
 # enabled = true
+# Force all egress through the proxy: makes the proxy mandatory and restricts
+# kernel-level egress to the proxy port only (no direct *:443). Fails closed —
+# if the proxy cannot start, the agent is not launched. (default: false)
+# forced = false
 # port = 0  # 0 = OS-assigned ephemeral port (avoids conflicts, default)
 # blocked_domains = "~/.config/cplt/blocked-domains.txt"
 # allowed_domains = "~/.config/cplt/allowed-domains.txt"
+# Fail-closed networking (opt-in, default: false). When true, egress is
+# restricted to the agent's built-in default allowlist (GitHub Copilot infra +
+# package registries for Copilot) merged with allowed_domains above; every other
+# domain is blocked. Override for a single run with --allow-all-domains.
+# default_allowlist = false
 # log_file = "~/.config/cplt/proxy.log"
 # Stderr verbosity: "none" (default/silent), "error", "blocked", or "all".
 # The log_file always records everything regardless of this setting.
@@ -57,6 +66,32 @@ pub fn default_config_contents() -> String {
 # Use for corporate internal services, e.g. MCP servers on your company's intranet.
 # Suffix matching: "intern.nav.no" covers all its subdomains.
 # allow_private_domains = ["intern.nav.no"]
+# Upstream (corporate) proxy to forward CONNECT tunnels through. When set, cplt
+# keeps enforcing ALL of its domain filtering, logging, and port checks first,
+# then forwards approved tunnels to this proxy instead of connecting directly.
+# Optional basic auth: "http://user:pass@host:8080". Only the http scheme is supported.
+# upstream = "http://corporate-proxy.example.com:8080"
+# Hosts that BYPASS the upstream proxy and are connected to directly (like
+# NO_PROXY). Only meaningful together with `upstream`. Suffix matching:
+# "example.com" covers all its subdomains. The ambient NO_PROXY/no_proxy env var
+# is merged in automatically. All of cplt's domain/port/SSRF filtering still
+# applies — a listed host is just connected directly instead of forwarded.
+# upstream_no_proxy = ["internal.example.com"]
+#
+# Subscribable blocklists (issue #144). GLOBAL-only, tighten-only, opt-in — no
+# subscription is enabled by default, so leaving this unset keeps today's
+# behavior. Cached lists are UNIONed into the effective blocklist (they can only
+# ADD blocks). Fetch with `cplt update-lists`. A fetch/verify failure falls back
+# to the last-good cache (fail-open); an entry may pin a sha256 (recommended),
+# and a hash mismatch rejects the update with a tamper warning.
+# [proxy.subscriptions]
+# refresh = "manual"   # "manual" (default), "daily", or "weekly"
+# blocklists = [
+#     # cplt-maintained default blocklist (opt-in — add it yourself):
+#     "https://raw.githubusercontent.com/navikt/cplt/main/blocked-domains.txt",
+#     # Pin a sha256 to reject tampered downloads:
+#     # { url = "https://example.com/blocklist.txt", sha256 = "<64-hex>" },
+# ]
 
 # ─── Allowed paths ──────────────────────────────────────────
 # Additional paths the sandboxed process may access.
@@ -76,6 +111,12 @@ pub fn default_config_contents() -> String {
 # Localhost ports to allow (localhost is blocked by default).
 # Use for MCP servers, dev servers, or local APIs.
 # localhost = [3000, 8080]
+#
+# Unix socket paths to allow access to.
+# socket = [
+#     "/var/run/docker.sock",
+#     "~/.codex/codex-lsp/daemon/daemon.sock",
+# ]
 
 # ─── Denied paths ───────────────────────────────────────────
 # Additional paths to explicitly block (overrides allows).
@@ -91,8 +132,20 @@ pub fn default_config_contents() -> String {
 # ─── Sandbox behavior ───────────────────────────────────────
 [sandbox]
 # Preferred AI coding agent. Auto-detected from PATH if not set.
-# Supported: copilot, opencode, gemini, antigravity, pi, shell
+# Supported: copilot, opencode, gemini, antigravity, pi, claude, shell
 # agent = "copilot"
+#
+# Named policy preset — sets a baseline for the five sandbox toggles below
+# (allow_localhost_any, allow_env_files, allow_tmp_exec, allow_docker,
+# allow_lifecycle_scripts). Individual keys still override the preset.
+#   strict      = all five off (deny-default)
+#   standard    = current defaults (all five off, scratch dir stays on)
+#   permissive  = localhost + tmp exec + lifecycle scripts on
+#   full-trust  = all five on
+# Omit for "standard" (a no-op baseline). E.g. permissive but keep tmp exec off:
+#   preset = "permissive"
+#   allow_tmp_exec = false
+# preset = "standard"
 #
 # Run sandbox-exec validation test on every launch (default: true).
 # Disable to save ~200ms startup if you trust your config.
@@ -123,6 +176,16 @@ pub fn default_config_contents() -> String {
 # Enable this if you work with Kotlin/Java projects that use inline mocking.
 # allow_jvm_attach = false
 #
+# Allow MSBuild worker-node unix sockets in /tmp.
+# Needed for `dotnet build`, which forks worker nodes that communicate with
+# the client over a Unix domain socket at /tmp/MSBuild<PID>.
+# This does NOT allow the persistent MSBuild Server (MSBuildServer-<hash>),
+# which stays blocked — reuse of that server is also disabled via
+# DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1. SSH agent and all other unix
+# sockets in /tmp remain blocked.
+# Enable this if you work with .NET/MSBuild projects.
+# allow_msbuild = false
+#
 # DANGEROUS: Allow Docker/Colima/OrbStack access inside the sandbox.
 # Exposes ~/.docker config (read-only) and Docker daemon unix sockets.
 # WARNING: Docker container volumes can mount any host path, completely
@@ -150,6 +213,21 @@ pub fn default_config_contents() -> String {
 # so tools like `go test`, `mise` inline tasks, and `node-gyp` can work.
 # Cleaned up automatically on exit.
 # scratch_dir = true
+#
+# Print the post-session project-change audit report (default: true). After the
+# sandboxed agent exits, cplt diffs the working tree against a pinned baseline
+# commit captured before the run and prints the net file changes to stderr,
+# flagging sensitive paths (CI/CD, Dockerfiles, lockfiles, scripts, .env, etc.).
+# Measured outside the sandbox, so it is not affected by commits/resets inside
+# the session. Suppressed by quiet or --no-audit.
+# audit = true
+#
+# Linux only: wrap the sandbox in Bubblewrap namespaces for defense-in-depth
+# (PID/IPC/UTS/cgroup/user namespaces plus a private /tmp). The host network
+# is shared so the filtering proxy keeps working. Unset = auto-detect: uses
+# bwrap when installed, falls back to Landlock + seccomp-BPF otherwise.
+# Set false to never use bwrap, true to require it (error if missing).
+# use_bubblewrap = true
 #
 # DANGEROUS: Allow process execution from system temp directories.
 # Re-enables exec from /tmp (Linux) or /private/tmp, /private/var/folders (macOS).

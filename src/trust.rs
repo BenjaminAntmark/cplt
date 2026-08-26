@@ -55,6 +55,15 @@ pub struct AcceptedProposals {
 /// project path as fallback. Returns a hex-encoded SHA-256 (full 64 chars)
 /// for use as a filename. This ensures collision resistance and stability
 /// across Rust versions/platforms.
+///
+/// # Security — the fingerprint is NOT an authenticity signal
+///
+/// The remote URL is attacker-controllable (`git remote set-url origin
+/// <victim>`), so the fingerprint alone cannot prove that a repo is the one an
+/// approval was granted for. Consumers MUST additionally verify the local
+/// checkout path with [`approved_path_matches`] before applying a trust
+/// entry's approved keys. See that function's docs for the confused-deputy
+/// attack this defends against.
 pub fn repo_fingerprint(project_dir: &Path) -> String {
     let identity = canonical_remote(project_dir).unwrap_or_else(|| {
         // Canonicalize to handle symlinks/relative paths consistently
@@ -283,6 +292,7 @@ pub fn proposal_content_hash(propose: &crate::repo_config::ProposeSection) -> St
         ("allow_jvm_attach", propose.allow_jvm_attach),
         ("allow_lifecycle_scripts", propose.allow_lifecycle_scripts),
         ("allow_localhost_any", propose.allow_localhost_any),
+        ("allow_msbuild", propose.allow_msbuild),
         ("allow_tmp_exec", propose.allow_tmp_exec),
     ];
     for (name, val) in bools {
@@ -314,6 +324,21 @@ pub fn proposal_content_hash(propose: &crate::repo_config::ProposeSection) -> St
         hasher.update(format!("allow.write={p}\n").as_bytes());
     }
 
+    // Unix-socket proposals are proposable AND applied (apply_repo_config), and a
+    // socket like /var/run/docker.sock is a host-escape vector. They MUST be part
+    // of the pinned content so a trusted repo cannot later add or change
+    // `[propose.allow] socket=[…]` without re-approval.
+    let mut socket: Vec<&str> = propose
+        .allow
+        .socket
+        .iter()
+        .map(std::string::String::as_str)
+        .collect();
+    socket.sort_unstable();
+    for p in &socket {
+        hasher.update(format!("allow.socket={p}\n").as_bytes());
+    }
+
     let mut ports: Vec<u16> = propose.allow.ports.clone();
     ports.sort_unstable();
     for port in &ports {
@@ -340,6 +365,64 @@ pub fn proposal_content_hash(propose: &crate::repo_config::ProposeSection) -> St
     let hash = hasher.finalize();
     // Full SHA-256 hex (64 chars) — collision-resistant content pinning
     hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Decide whether a stored approval is stale relative to the current proposal
+/// content hash and must be re-approved before its keys can be applied.
+///
+/// Security: an EMPTY `stored_hash` is a legacy trust file written before content
+/// pinning existed. It pins nothing, so it MUST be treated as stale — never as a
+/// match. If it were treated as "matches", the previously-approved keys would be
+/// applied against arbitrary (possibly malicious) proposal *values* with no
+/// re-prompt. Any mismatch — including empty-vs-current — invalidates, forcing a
+/// one-time re-approval that writes a real hash.
+pub fn approval_is_stale(stored_hash: &str, current_hash: &str) -> bool {
+    stored_hash != current_hash
+}
+
+/// Check whether a trust entry was approved at the current local checkout path.
+///
+/// # Why (Finding 4 — trust identity is a spoofable git origin URL)
+///
+/// [`repo_fingerprint`] keys the trust store on the normalized git remote URL,
+/// which the repo can forge: a malicious checkout can `git remote set-url
+/// origin <victim>` and copy the victim's approved `[propose]` block verbatim
+/// (so the pinned content hash matches too) to inherit the victim's approved
+/// dangerous permissions with no re-prompt — a classic confused-deputy
+/// escalation. An origin-URL match is therefore NOT sufficient authentication.
+///
+/// To defeat this we additionally bind every approval to the absolute *local
+/// checkout path* where it was granted (recorded in `repo.path`). Presenting a
+/// trusted fingerprint from a DIFFERENT on-disk location no longer auto-applies
+/// — the user must re-approve. An attacker cannot place their repo at the
+/// victim's exact path without already controlling that location.
+///
+/// Both sides are canonicalized (resolving symlinks / `.` / `..`) so cosmetic
+/// path differences don't force spurious re-approval — the same repo at the
+/// same path stays trusted. A legacy entry with an empty `path` (written before
+/// path binding existed) matches nothing, forcing a one-time re-approval that
+/// records the real path.
+///
+/// # Fail-closed
+///
+/// This is a security gate, so canonicalization failure MUST be treated as a
+/// mismatch, never as a match. If *either* the stored approved path or the
+/// current project path cannot be canonicalized (missing, unreadable, symlink
+/// loop, …) the comparison of raw strings could be spoofed or could silently
+/// pass on non-normalized input, so we return `false` (not trusted → re-approval
+/// required) rather than falling back to a lexical comparison.
+pub fn approved_path_matches(entry: &TrustEntry, project_dir: &Path) -> bool {
+    if entry.repo.path.is_empty() {
+        return false;
+    }
+    // Fail closed: a canonicalize error on either side means "not trusted".
+    let (Ok(stored), Ok(current)) = (
+        std::fs::canonicalize(Path::new(&entry.repo.path)),
+        std::fs::canonicalize(project_dir),
+    ) else {
+        return false;
+    };
+    stored == current
 }
 
 #[cfg(test)]
@@ -537,6 +620,94 @@ approved_at = "2026-05-01T12:00:00Z"
     }
 
     #[test]
+    fn empty_stored_hash_is_stale() {
+        // Legacy trust files have an empty content_hash. It must NOT be treated
+        // as "matches" — it should invalidate and force re-approval. A non-empty
+        // matching hash stays fresh; a non-empty differing hash is stale.
+        let current = "a".repeat(64);
+        assert!(
+            approval_is_stale("", &current),
+            "empty (legacy) stored hash must be treated as stale"
+        );
+        assert!(
+            approval_is_stale("deadbeef", &current),
+            "differing stored hash must be stale"
+        );
+        assert!(
+            !approval_is_stale(&current, &current),
+            "matching non-empty stored hash must stay fresh (no false re-prompt)"
+        );
+    }
+
+    #[test]
+    fn approved_path_matches_same_path() {
+        // Same remote + same local checkout path → still trusted (no false re-prompt).
+        let dir = std::env::temp_dir();
+        let entry = TrustEntry {
+            repo: RepoIdentity {
+                remote: "github.com/navikt/spleis".to_string(),
+                path: dir.to_string_lossy().into_owned(),
+            },
+            ..Default::default()
+        };
+        assert!(approved_path_matches(&entry, &dir));
+    }
+
+    #[test]
+    fn approved_path_mismatch_is_not_trusted() {
+        // Finding 4: a malicious repo with the victim's remote (same fingerprint,
+        // same copied content hash) presented from a DIFFERENT local path must
+        // NOT inherit the victim's approval — origin match alone is insufficient.
+        let entry = TrustEntry {
+            repo: RepoIdentity {
+                remote: "github.com/navikt/spleis".to_string(),
+                path: "/home/victim/spleis".to_string(),
+            },
+            ..Default::default()
+        };
+        assert!(!approved_path_matches(
+            &entry,
+            Path::new("/home/attacker/evil-clone")
+        ));
+    }
+
+    #[test]
+    fn approved_path_empty_legacy_is_not_trusted() {
+        // A legacy entry (empty path, pre path-binding) pins no location, so it
+        // must force a one-time re-approval rather than auto-trusting anywhere.
+        let entry = TrustEntry {
+            repo: RepoIdentity {
+                remote: "github.com/navikt/spleis".to_string(),
+                path: String::new(),
+            },
+            ..Default::default()
+        };
+        assert!(!approved_path_matches(
+            &entry,
+            Path::new("/home/user/spleis")
+        ));
+    }
+
+    #[test]
+    fn approved_path_noncanonicalizable_is_not_trusted() {
+        // Fail-closed: if the stored approved path cannot be canonicalized (here,
+        // a nonexistent path that is byte-for-byte identical to the current one),
+        // the gate must NOT trust it. A lexical fallback would return `true` for
+        // two identical raw strings even though neither resolves on disk, which
+        // would let a spoofed/non-normalized path inherit an approval — so the
+        // gate returns `false` and forces a re-approval instead.
+        let missing = "/nonexistent-cplt-test-path/attacker/spleis";
+        let entry = TrustEntry {
+            repo: RepoIdentity {
+                remote: "github.com/navikt/spleis".to_string(),
+                path: missing.to_string(),
+            },
+            ..Default::default()
+        };
+        assert!(!approved_path_matches(&entry, Path::new(missing)));
+    }
+
+    #[test]
     fn proposal_content_hash_is_stable() {
         use crate::repo_config::{ProposeAllowSection, ProposeSection};
 
@@ -578,6 +749,52 @@ approved_at = "2026-05-01T12:00:00Z"
         assert_ne!(
             proposal_content_hash(&propose1),
             proposal_content_hash(&propose2)
+        );
+    }
+
+    #[test]
+    fn proposal_content_hash_changes_on_socket_change() {
+        // Security: `propose.allow.socket` is applied by apply_repo_config and a
+        // socket like /var/run/docker.sock is a host-escape vector. Changing it
+        // must invalidate an existing approval, so it must alter the content hash.
+        use crate::repo_config::{ProposeAllowSection, ProposeSection};
+
+        let base = ProposeSection {
+            allow: ProposeAllowSection {
+                read: vec!["~/.gradle/gradle.properties".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let with_socket = ProposeSection {
+            allow: ProposeAllowSection {
+                read: vec!["~/.gradle/gradle.properties".to_string()],
+                socket: vec!["/var/run/docker.sock".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_ne!(
+            proposal_content_hash(&base),
+            proposal_content_hash(&with_socket),
+            "adding a proposed socket must change the content hash"
+        );
+
+        // Changing the socket path must also change the hash.
+        let with_other_socket = ProposeSection {
+            allow: ProposeAllowSection {
+                read: vec!["~/.gradle/gradle.properties".to_string()],
+                socket: vec!["/tmp/other.sock".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_ne!(
+            proposal_content_hash(&with_socket),
+            proposal_content_hash(&with_other_socket),
+            "changing a proposed socket path must change the content hash"
         );
     }
 

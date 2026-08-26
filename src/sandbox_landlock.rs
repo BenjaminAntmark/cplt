@@ -11,9 +11,20 @@
 //!
 //! Landlock is allowlist-only — it cannot deny access to subpaths within an
 //! allowed directory. On macOS, SBPL can deny `.env` reads and `.git/hooks`
-//! writes inside the project dir at the kernel level. On Linux, these
-//! protections come from the proxy layer (exfiltration blocking) and
-//! environment hardening (GIT_CONFIG overrides), not from filesystem rules.
+//! writes inside the project dir at the kernel level. Landlock cannot, so this
+//! is a real platform asymmetry — do not overclaim parity:
+//!
+//! - `.env` / secret reads: the project tree is readable, but the CONNECT
+//!   proxy blocks HTTPS exfiltration of whatever is read (defense-in-depth,
+//!   not a read deny).
+//! - `.git/hooks`, `.git/config`, `.gitmodules`, `.cplt.toml`: these stay
+//!   **writable** under Landlock alone. Env hardening (`GIT_CONFIG_NOSYSTEM`,
+//!   the injected `GIT_CONFIG_*` overrides) constrains git's *config
+//!   resolution* for commands run inside the sandbox — it does NOT stop the
+//!   agent from writing a `.git/hooks/post-commit` that then runs unsandboxed
+//!   the next time the user runs git. That persistence gap is only closed when
+//!   the Bubblewrap layer is active, which re-binds the project's pre-existing
+//!   git-persistence paths read-only (see `sandbox_bubblewrap::build_bwrap_args`).
 //!
 //! Landlock network rules (ABI v4+) are port-based, not address-based.
 //! This means port 443 allows connecting to ANY host on that port, including
@@ -85,6 +96,12 @@ pub struct LandlockPolicy {
     /// network rules are port-based only — they cannot distinguish localhost
     /// from remote hosts. The proxy still provides domain-level filtering.
     pub restrict_net_connect: bool,
+    /// Proxy-forced mode (#53): kernel egress is locked to the proxy port and
+    /// the default `*:443` allow is dropped. Recorded here so `precompute()` can
+    /// FAIL CLOSED when the kernel cannot enforce TCP-connect restriction
+    /// (Landlock ABI < v4): warn-and-continue would launch the agent with open
+    /// direct networking behind the very flag meant to prevent it.
+    pub proxy_forced: bool,
     /// Home directory — used to pre-create writable cache directories that
     /// Landlock needs to open(O_PATH) before the sandbox is applied.
     pub home_dir: PathBuf,
@@ -107,7 +124,11 @@ pub struct LandlockPolicy {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct PrecomputedSandbox {
-    pub abi_version: ABI,
+    // NOTE: the kernel ABI version is deliberately *not* stored here. Ruleset
+    // construction uses `CompatLevel::BestEffort` (see `build_best_effort_ruleset`)
+    // which downgrades unsupported features per-kernel, so `apply_precomputed()`
+    // never branches on the ABI version. Availability is still probed once in
+    // `precompute()` for the diagnostic network warning.
     /// Pre-opened `O_PATH` file descriptors for Landlock filesystem rules.
     /// Opened in `precompute()` (parent), used in `apply_precomputed()` (child).
     /// Raw fds (i32) so the struct remains Clone-able. Closed on exec via
@@ -203,6 +224,8 @@ const LINUX_TOOL_DIRS: &[&str] = &[
 const LINUX_HOME_CONFIG_FILES: &[&str] = &[
     // Git configuration (includes user-config, attributes, ignore, etc.)
     ".gitconfig",
+    ".gitconfig.local",
+    ".gitignore_global",
     ".config/git",
     // GitHub CLI auth (specific files only)
     ".config/gh/hosts.yml",
@@ -243,6 +266,27 @@ const DEVICE_FILES: &[&str] = &[
 ///
 /// Returns a `LandlockPolicy` that can be applied with `apply_policy()`
 /// on Linux, or described with `describe_policy()` on any platform.
+/// True if `subdir` is a safe relative cache subdirectory: non-empty and every
+/// path component is a normal name (rejects `..`, `.`, an absolute root, or a
+/// Windows-style prefix).
+///
+/// Load-bearing for the Linux cache-exec carve-out: the joined path is opened
+/// with `O_PATH`, and the kernel resolves `..` at open() time. Without this
+/// filter a crafted value like `../../bin` would grant execute *outside*
+/// `~/.cache`. (macOS SBPL is immune because `subpath` does literal prefix
+/// matching on already-canonicalized paths, where `..` never appears.)
+fn is_safe_cache_subdir(subdir: &str) -> bool {
+    use std::path::Component;
+    let mut saw_component = false;
+    for component in std::path::Path::new(subdir).components() {
+        match component {
+            Component::Normal(_) => saw_component = true,
+            _ => return false,
+        }
+    }
+    saw_component
+}
+
 pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
     let mut fs_rules = Vec::new();
     let home = config.home_dir;
@@ -329,6 +373,48 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
                     ioctl: false,
                 },
             });
+        }
+    }
+
+    // ── Cache exec carve-out (opt-in; Linux equivalent of macOS allow_cache_exec) ──
+    // `~/.cache` is granted read+write by HOME_TOOL_DIRS but deliberately NOT
+    // execute, to block binary-drop staging (a rogue agent writing a binary into
+    // a cache dir and running it). `--allow-cache-exec <SUBDIR>` opts a specific
+    // subdir back into exec for tools that legitimately run binaries from there
+    // (e.g. Playwright's `ms-playwright/chromium-*`); `--allow-cache-exec-any`
+    // opens exec across the entire `~/.cache` tree (dangerous — separate flag).
+    //
+    // Landlock grants are additive (union over a path's ancestors), so adding an
+    // execute rule on `~/.cache/<subdir>` grants exec there while the rest of
+    // `~/.cache` stays non-executable.
+    //
+    // SECURITY: subdir entries are filtered to traversal-free relative paths via
+    // is_safe_cache_subdir() — see that function for why this is load-bearing on
+    // Linux but not macOS.
+    let cache_base = home.join(".cache");
+    if config.allow_cache_exec_any {
+        fs_rules.push(FsRule {
+            path: cache_base,
+            access: FsAccess {
+                read: true,
+                write: true,
+                execute: true,
+                ioctl: false,
+            },
+        });
+    } else {
+        for subdir in config.allow_cache_exec {
+            if is_safe_cache_subdir(subdir) {
+                fs_rules.push(FsRule {
+                    path: cache_base.join(subdir),
+                    access: FsAccess {
+                        read: true,
+                        write: true,
+                        execute: true,
+                        ioctl: false,
+                    },
+                });
+            }
         }
     }
 
@@ -471,6 +557,19 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
         });
     }
 
+    // ── Extra socket paths from config ──
+    for p in config.extra_socket {
+        fs_rules.push(FsRule {
+            path: p.clone(),
+            access: FsAccess {
+                read: true,
+                write: true,
+                execute: false,
+                ioctl: false,
+            },
+        });
+    }
+
     // ── GPG signing files (read-only subset of ~/.gnupg) ──
     if config.allow_gpg_signing {
         for &file in policy::GPG_SIGNING_ALLOW_FILES {
@@ -527,6 +626,19 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
                 ioctl: false,
             },
         });
+
+        // Copilot SEA cache — auto-updaters download newer versions here.
+        // Execute is required for Node to spawn the newer ripgrep / helpers.
+        // (Write access is already inherited from the broader ~/.cache allow).
+        fs_rules.push(FsRule {
+            path: home.join(".cache/copilot/pkg"),
+            access: FsAccess {
+                read: true,
+                write: false,
+                execute: true,
+                ioctl: false,
+            },
+        });
     }
     for dir in config.agent_dirs {
         fs_rules.push(FsRule {
@@ -553,9 +665,30 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
     }
 
     // ── Network rules (requires ABI v4+, kernel 6.7+) ──
-    // Always allow HTTPS (443) — Copilot needs it to reach GitHub APIs.
+    // Default: allow HTTPS (443) — Copilot needs it to reach GitHub APIs.
     // This mirrors the macOS SBPL profile which allows outbound 443.
-    let mut net_rules = vec![NetRule { port: 443 }];
+    //
+    // Proxy-forced mode (#53): drop the 443 seed so the ONLY allowed egress
+    // port is the proxy port (plus any configured localhost ports). Landlock
+    // network rules are port-based and CANNOT pin to localhost, so restricting
+    // the allowed port set to the proxy port is how we force all HTTPS traffic
+    // through the CONNECT proxy — a direct connect to any host on :443 is then
+    // kernel-denied, defeating the `env -u HTTPS_PROXY` / raw-socket bypass.
+    //
+    // Fail closed: if `proxy_forced` is set but no proxy port is present
+    // (a contradiction the orchestration in main.rs already prevents), we still
+    // emit a policy with NO 443 rule rather than silently re-seeding 443 — an
+    // over-restrictive (deny) policy is the safe failure, not an open one.
+    //
+    // Residual (Linux only): because Landlock is port-based, allowing the proxy
+    // port also allows `evil.com:<proxy_port>` if something listens there. That
+    // narrow channel is closed by #114 (netns + localhost pinning). On macOS the
+    // SBPL profile pins to `localhost:<proxy_port>`, so there is no residual.
+    let mut net_rules = if config.proxy_forced {
+        Vec::new()
+    } else {
+        vec![NetRule { port: 443 }]
+    };
     if let Some(port) = config.proxy_port
         && !net_rules.iter().any(|r| r.port == port)
     {
@@ -576,9 +709,12 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
     // them to the ruleset — Landlock is deny-by-default.
     //
     // Note: This means we cannot deny subpaths within an allowed tree
-    // (e.g. .env files inside the project dir). Those protections come
-    // from the proxy (blocks exfiltration) and env hardening (blocks
-    // hook injection). See module-level doc comment.
+    // (e.g. .env files, or .git/hooks, inside the project dir). For .env the
+    // proxy blocks exfiltration (defense-in-depth). But project-internal
+    // .git/hooks / .git/config / .gitmodules / .cplt.toml stay WRITABLE here —
+    // env hardening does NOT stop an agent from planting a hook that runs
+    // unsandboxed on the next git invocation. That gap is closed only by the
+    // Bubblewrap read-only re-bind. See module-level doc comment.
 
     // Landlock network rules are port-based only — they cannot distinguish
     // localhost from remote hosts. When allow_localhost_any is true, we must
@@ -590,6 +726,7 @@ pub fn generate_policy(config: &super::SandboxConfig) -> LandlockPolicy {
         fs_rules,
         net_rules,
         restrict_net_connect,
+        proxy_forced: config.proxy_forced,
         home_dir: home.to_path_buf(),
     }
 }
@@ -675,8 +812,11 @@ pub fn describe_policy(policy: &LandlockPolicy) -> String {
 
     out.push_str("# Note: Landlock is allowlist-only. Paths not listed above are denied.\n");
     out.push_str(
-        "# Intra-project deny rules (.env, .pem, .git/hooks) are enforced by\n\
-         # environment hardening and proxy filtering, not filesystem rules.\n",
+        "# Landlock cannot deny subpaths inside the writable project dir, so\n\
+         # .env/.pem reads are mitigated only by proxy exfiltration filtering,\n\
+         # and .git/hooks / .git/config / .gitmodules / .cplt.toml stay WRITABLE\n\
+         # (a persistence asymmetry vs macOS). Bubblewrap, when active, re-binds\n\
+         # the project's pre-existing git-persistence paths read-only.\n",
     );
 
     out
@@ -684,70 +824,148 @@ pub fn describe_policy(policy: &LandlockPolicy) -> String {
 
 // ── Linux-only: Landlock kernel application ────────────────────
 
+/// Highest kernel-supported Landlock ABI as a plain version number.
+///
+/// Delegates to [`check_availability`], which performs the single-syscall
+/// version probe (never securityfs: `/sys/kernel/security/landlock/abi_version`
+/// is root-only on some hosts such as GitHub Actions runners, so file-based
+/// probing under-reports availability).
+#[cfg(target_os = "linux")]
+pub fn available_abi_version() -> Option<u32> {
+    Some(match check_availability().ok()? {
+        ABI::V6 => 6,
+        ABI::V5 => 5,
+        ABI::V4 => 4,
+        ABI::V3 => 3,
+        ABI::V2 => 2,
+        _ => 1,
+    })
+}
+
 /// Check Landlock availability and return the highest supported ABI version.
 ///
-/// Probes the kernel by attempting to create a Ruleset for each ABI level
-/// (V6 down to V1) with `HardRequirement` compatibility. Returns the highest
-/// ABI that the kernel successfully supports.
+/// # Single-probe, best-effort strategy
+///
+/// This performs the officially recommended availability probe: one
+/// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` syscall,
+/// which returns the highest ABI version the running kernel supports (or a
+/// negative errno if Landlock is unavailable). It replaces the historical
+/// V6→V1 hard-requirement probe loop.
+///
+/// Enforcement logic deliberately does **not** branch on the returned version:
+/// the actual ruleset is built with [`CompatLevel::BestEffort`], so the
+/// `landlock` crate transparently drops the access rights the kernel lacks
+/// (see [`build_best_effort_ruleset`]). This keeps cplt portable across kernels
+/// 5.13 → 6.12+ without per-ABI feature branching, which the crate authors
+/// explicitly discourage ("it is difficult to track detailed ABI differences").
+/// The returned version is used only for diagnostics (`--doctor`) and the
+/// "network filtering unavailable on this kernel" warning.
+///
+/// The version query is a direct syscall, not a securityfs read, so it works
+/// even where `/sys/kernel/security/landlock/abi_version` is root-only
+/// (e.g. GitHub Actions runners).
 ///
 /// Called in the parent process during `prepare()` — never in `pre_exec`.
 #[cfg(target_os = "linux")]
 pub fn check_availability() -> Result<ABI, String> {
-    const ABI_PROBE_ORDER: [ABI; 6] = [ABI::V6, ABI::V5, ABI::V4, ABI::V3, ABI::V2, ABI::V1];
+    // LANDLOCK_CREATE_RULESET_VERSION flag (== 1): asks the kernel for the
+    // supported ABI version instead of creating a real ruleset.
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_ulong = 1;
 
-    let mut last_error = None;
-    for &abi in &ABI_PROBE_ORDER {
-        match probe_abi_candidate(abi) {
-            Ok(()) => return Ok(abi),
-            Err(err) => {
-                last_error = Some(format!("ABI {abi:?}: {err}"));
-            }
-        }
-    }
-
-    match last_error {
-        None => {
-            unreachable!("ABI_PROBE_ORDER is non-empty")
-        }
-        Some(e) => Err(format!(
-            "Landlock is not available on this system: {e}\n\
-             Requires Linux 5.13+ with Landlock enabled in the kernel.\n\
-             Check: cat /sys/kernel/security/lsm (should include 'landlock')"
-        )),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn probe_abi_candidate(abi: ABI) -> Result<(), String> {
-    use landlock::{
-        Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr, Scope,
+    // SAFETY: a NULL attr with size 0 plus the VERSION flag is the documented
+    // version-query form of landlock_create_ruleset(2). It allocates no file
+    // descriptor and has no side effects; it only returns the ABI version.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
     };
 
-    let mut ruleset = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
-
-    ruleset = ruleset
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| format!("filesystem access probe failed: {e}"))?;
-
-    let handled_net = AccessNet::from_all(abi);
-    if !handled_net.is_empty() {
-        ruleset = ruleset
-            .handle_access(handled_net)
-            .map_err(|e| format!("network access probe failed: {e}"))?;
+    if ret < 1 {
+        return Err("Landlock is not available on this system.\n\
+             Requires Linux 5.13+ with Landlock enabled in the kernel.\n\
+             Check: cat /sys/kernel/security/lsm (should include 'landlock')"
+            .to_string());
     }
 
-    let scopes = Scope::from_all(abi);
-    if !scopes.is_empty() {
-        ruleset = ruleset
-            .scope(scopes)
-            .map_err(|e| format!("scope probe failed: {e}"))?;
-    }
+    // Clamp to the highest ABI this build understands. A newer kernel reporting
+    // a version above V6 is treated as V6 — best-effort construction still
+    // opportunistically enables every feature the kernel supports.
+    let abi = match ret {
+        1 => ABI::V1,
+        2 => ABI::V2,
+        3 => ABI::V3,
+        4 => ABI::V4,
+        5 => ABI::V5,
+        _ => ABI::V6,
+    };
+    Ok(abi)
+}
 
-    ruleset
-        .create()
-        .map_err(|e| format!("ruleset creation probe failed: {e}"))?;
+/// Build a created Landlock ruleset using the official best-effort pattern.
+///
+/// # Why best-effort (kernel-version portability)
+///
+/// Rather than probing each ABI level and hard-requiring a specific one, we
+/// declare the **maximum** feature set once and let the `landlock` crate strip
+/// whatever the running kernel cannot enforce:
+///
+/// * The ABI v1 filesystem baseline is a **hard requirement**. If the kernel
+///   cannot enforce even v1 filesystem access control, ruleset construction
+///   fails here and the sandbox refuses to run (fail closed — see below).
+/// * Everything above v1 (Refer, Truncate, IoctlDev, TCP-connect scoping, …)
+///   is declared at the v6 level under [`CompatLevel::BestEffort`], so on older
+///   kernels those rights are silently dropped instead of causing a hard error.
+///
+/// This lets one binary degrade gracefully across kernels 5.13 → 6.12+ without
+/// branching on the ABI version in application code.
+///
+/// # Fail-closed contract
+///
+/// Best-effort applies to *feature downgrade across ABI versions only*, never
+/// to skipping enforcement. The hard-required v1 baseline plus the
+/// `RulesetStatus::NotEnforced` check at each `restrict_self()` call site
+/// guarantee the sandbox never silently runs the agent unsandboxed.
+///
+/// `restrict_net_connect` controls whether TCP connect is handled at all: when
+/// false (e.g. `--allow-localhost-any`) we do not handle `AccessNet::ConnectTcp`,
+/// leaving connect unrestricted by Landlock (the proxy provides filtering).
+#[cfg(target_os = "linux")]
+fn build_best_effort_ruleset(
+    restrict_net_connect: bool,
+) -> std::io::Result<landlock::RulesetCreated> {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+    };
 
-    Ok(())
+    let ruleset = Ruleset::default()
+        // SECURITY: hard-require the v1 filesystem baseline — fail closed if the
+        // kernel cannot provide even that.
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .map_err(std::io::Error::other)?
+        // Opportunistically request everything up to v6; the crate drops the
+        // unsupported rights on older kernels.
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(ABI::V6))
+        .map_err(std::io::Error::other)?;
+
+    // Handle TCP connect (ABI v4+) only when network restriction is enabled.
+    // Under BestEffort this is silently dropped on kernels < 6.7; the proxy is
+    // then the sole network control. We intentionally do NOT handle BindTcp —
+    // outbound connect is the only network access cplt scopes.
+    let ruleset = if restrict_net_connect {
+        ruleset
+            .handle_access(AccessNet::ConnectTcp)
+            .map_err(std::io::Error::other)?
+    } else {
+        ruleset
+    };
+
+    ruleset.create().map_err(std::io::Error::other)
 }
 
 /// Pre-compute all sandbox data in the parent process.
@@ -773,6 +991,47 @@ fn probe_abi_candidate(abi: ABI) -> Result<(), String> {
 ///
 /// Called once in `prepare()`. The returned `PrecomputedSandbox` is
 /// cloned into the `pre_exec` closure.
+/// Fail-closed gate for proxy-forced mode (#53).
+///
+/// `proxy_forced` locks kernel egress to the proxy port, which is only
+/// enforceable via Landlock's `ConnectTcp` access right (ABI v4+, kernel 6.7+).
+/// On older kernels that right is unavailable, so no net rule is ever applied —
+/// returning an error here makes the caller refuse to launch rather than run the
+/// agent with unrestricted direct networking behind a misleading warning.
+///
+/// Returns `Ok(())` when not in proxy-forced mode (the caller's existing
+/// warn-and-continue behavior is unaffected) or when the ABI can enforce the
+/// restriction.
+#[cfg(target_os = "linux")]
+fn check_proxy_forced_enforceable(
+    proxy_forced: bool,
+    abi_version: ABI,
+    restrict_net_connect: bool,
+) -> Result<(), String> {
+    if proxy_forced && abi_version < ABI::V4 {
+        return Err(format!(
+            "proxy.forced requires kernel-level network restriction \
+             (Landlock ABI v4+, kernel 6.7+), which this kernel does not support \
+             (probed ABI v{abi_version}); cannot honor forced egress. \
+             Upgrade the kernel or disable proxy.forced."
+        ));
+    }
+    // Defense in depth: proxy.forced also requires net-connect restriction to be
+    // ON. `restrict_net_connect` is false only when `allow_localhost_any` is set,
+    // a combination main.rs already rejects before launch — but guard it here at
+    // the enforcement layer too, so a future launch path that forgets the
+    // orchestration conflict check can never silently launch with open
+    // networking. This never fires on a valid current path.
+    if proxy_forced && !restrict_net_connect {
+        return Err(
+            "proxy.forced requires kernel network restriction, but it is disabled by \
+             allow_localhost_any; refusing to launch (fail-closed, no open networking)."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub fn precompute(policy: LandlockPolicy) -> Result<PrecomputedSandbox, String> {
     use std::ffi::CString;
@@ -780,6 +1039,20 @@ pub fn precompute(policy: LandlockPolicy) -> Result<PrecomputedSandbox, String> 
 
     let abi_version = check_availability()?;
     let seccomp_filter = build_seccomp_filter();
+
+    // Fail closed (#53): proxy-forced mode locks kernel egress to the proxy port
+    // (the default `*:443` allow is dropped). Enforcing that requires Landlock
+    // TCP-connect restriction (ConnectTcp, ABI v4+ / kernel 6.7+). If the kernel
+    // cannot enforce it, warn-and-continue would launch the agent with open
+    // direct networking — the exact bypass proxy-forced exists to close. Refuse
+    // to launch instead. The non-forced path keeps its warn-and-continue
+    // behavior below. macOS SBPL is unaffected (it enforces regardless).
+    check_proxy_forced_enforceable(
+        policy.proxy_forced,
+        abi_version,
+        policy.restrict_net_connect,
+    )?;
+
     if abi_version < ABI::V4 && policy.restrict_net_connect {
         // Check if proxy is configured (proxy_port would have been added to net_rules)
         let has_proxy = policy.net_rules.iter().any(|r| r.port != 443);
@@ -816,6 +1089,25 @@ pub fn precompute(policy: LandlockPolicy) -> Result<PrecomputedSandbox, String> 
         }
     }
 
+    // Pre-create cache-exec subdirs (e.g. ~/.cache/ms-playwright) that may not
+    // exist on first run. Landlock skips O_PATH on non-existent paths, so without
+    // this the execute rule would be silently dropped and the tool's binary would
+    // stay non-executable until cplt is restarted after the dir is populated.
+    //
+    // Scope: only writable+executable rules under ~/.cache — i.e. exactly the
+    // cache-exec carve-outs from generate_policy(). User --allow-write paths live
+    // elsewhere and are deliberately not pre-created (see comment above).
+    let cache_base = policy.home_dir.join(".cache");
+    for rule in &policy.fs_rules {
+        if rule.access.write
+            && rule.access.execute
+            && rule.path.starts_with(&cache_base)
+            && !rule.path.exists()
+        {
+            let _ = std::fs::create_dir_all(&rule.path);
+        }
+    }
+
     // Pre-open all filesystem paths in the parent process.
     // This avoids CString allocation and open() calls in pre_exec.
     // Paths under /proc/self are magic symlinks that resolve to /proc/<pid> —
@@ -840,7 +1132,6 @@ pub fn precompute(policy: LandlockPolicy) -> Result<PrecomputedSandbox, String> 
     let restrict_net_connect = policy.restrict_net_connect;
 
     Ok(PrecomputedSandbox {
-        abi_version,
         pre_opened_fds,
         deferred_paths,
         net_rules,
@@ -982,27 +1273,13 @@ fn build_seccomp_filter() -> Vec<BpfInstruction> {
 /// The seccomp filter application is allocation-free (raw prctl syscall).
 #[cfg(target_os = "linux")]
 pub fn apply_precomputed(sandbox: &PrecomputedSandbox) -> std::io::Result<()> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus,
-    };
+    use landlock::{AccessNet, NetPort, RulesetCreatedAttr, RulesetStatus};
 
-    let ruleset = Ruleset::default()
-        .handle_access(AccessFs::from_all(sandbox.abi_version))
-        .map_err(std::io::Error::other)?;
-
-    // Handle ConnectTcp on ABI v4+ only when network restriction is enabled.
-    // When allow_localhost_any is set, we skip this — Landlock cannot
-    // distinguish localhost from remote, so we rely on the proxy instead.
-    let ruleset = if sandbox.abi_version >= ABI::V4 && sandbox.restrict_net_connect {
-        ruleset
-            .handle_access(AccessNet::ConnectTcp)
-            .map_err(std::io::Error::other)?
-    } else {
-        ruleset
-    };
-
-    let mut created = ruleset.create().map_err(std::io::Error::other)?;
+    // Best-effort ruleset: full v6 feature set declared, unsupported rights
+    // dropped by the crate on older kernels. The hard-required v1 baseline plus
+    // the NotEnforced check below keep this fail-closed. See
+    // [`build_best_effort_ruleset`].
+    let mut created = build_best_effort_ruleset(sandbox.restrict_net_connect)?;
 
     // Add filesystem rules for deferred paths (e.g. /proc/self).
     // These are magic symlinks that resolve per-process — opened here in the
@@ -1014,7 +1291,7 @@ pub fn apply_precomputed(sandbox: &PrecomputedSandbox) -> std::io::Result<()> {
         if raw_fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let path_beneath_rule = create_path_beneath_rule(sandbox.abi_version, &raw_fd, access);
+        let path_beneath_rule = create_path_beneath_rule(&raw_fd, access);
         created = created
             .add_rule(path_beneath_rule)
             .map_err(std::io::Error::other)?;
@@ -1023,14 +1300,16 @@ pub fn apply_precomputed(sandbox: &PrecomputedSandbox) -> std::io::Result<()> {
     // Add filesystem rules using pre-opened file descriptors.
     // No open() or CString allocation — just borrow the raw fd.
     for &(raw_fd, access) in &sandbox.pre_opened_fds {
-        let path_beneath_rule = create_path_beneath_rule(sandbox.abi_version, &raw_fd, &access);
+        let path_beneath_rule = create_path_beneath_rule(&raw_fd, &access);
         created = created
             .add_rule(path_beneath_rule)
             .map_err(std::io::Error::other)?;
     }
 
-    // Add network rules (ABI v4+, only when network restriction is active).
-    if sandbox.abi_version >= ABI::V4 && sandbox.restrict_net_connect {
+    // Add network rules only when network restriction is active. On kernels
+    // < 6.7 the ConnectTcp handling was best-effort-dropped above, so these
+    // NetPort rules are silently dropped too (no per-ABI branch needed here).
+    if sandbox.restrict_net_connect {
         for rule in &sandbox.net_rules {
             created = created
                 .add_rule(NetPort::new(rule.port, AccessNet::ConnectTcp))
@@ -1053,9 +1332,105 @@ pub fn apply_precomputed(sandbox: &PrecomputedSandbox) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Apply Landlock + seccomp to the current process from a plain rule list,
+/// opening every `O_PATH` fd **in the caller's own mount namespace**.
+///
+/// # Why this exists (Bubblewrap re-entry)
+///
+/// The normal path splits work between `precompute()` (parent: opens fds,
+/// builds BPF) and `apply_precomputed()` (child pre_exec: raw syscalls only).
+/// Those fds are opened in the **host** mount namespace before `fork()`.
+///
+/// Under Bubblewrap that is wrong: `bwrap` replaces `/proc`, `/dev` and
+/// `/tmp` with fresh mounts and mirrors writable paths via bind mounts, so
+/// the inodes visible at those paths *inside* the namespaces differ from the
+/// host inodes a pre-`fork()` fd would reference. Landlock rules bind to the
+/// inode behind the fd, so host fds would grant rights on the wrong objects
+/// (e.g. the host `/tmp`, invisible inside) and miss the real ones (the
+/// namespace's fresh `/tmp` tmpfs, its `--dev` device nodes, its devpts).
+///
+/// This function is called by the re-entry helper **inside** the bwrap
+/// namespaces (a freshly exec'd, single-threaded process). Opening the fds
+/// here binds each rule to exactly the inode present at that path inside the
+/// namespaces, making Landlock semantics under bwrap identical to the
+/// non-bwrap path. Because the process is single-threaded and pre-`main`,
+/// ordinary allocation and `open()` are safe — none of the async-signal
+/// constraints of `apply_precomputed()` apply.
+///
+/// The process must `execve()` the agent immediately afterwards; the leaked
+/// `O_PATH | O_CLOEXEC` fds are closed by that `execve`.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_landlock_and_seccomp_now(
+    fs_rules: &[FsRule],
+    net_rules: &[NetRule],
+    restrict_net_connect: bool,
+) -> std::io::Result<()> {
+    use landlock::{AccessNet, NetPort, RulesetCreatedAttr, RulesetStatus};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Same best-effort construction as the fork-based path — the hard-required
+    // v1 baseline fails closed if Landlock is unavailable inside the namespace.
+    let mut created = build_best_effort_ruleset(restrict_net_connect)?;
+
+    // Open each rule's path in *this* namespace. `/proc/self` resolves to this
+    // process's pid, which is preserved across the upcoming `execve()`, so no
+    // deferral is needed here (unlike the fork-based path).
+    for rule in fs_rules {
+        let c_path = CString::new(rule.path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::other("path contains null byte"))?;
+        let raw_fd: RawFd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if raw_fd < 0 {
+            // Path not present inside the namespace — skip, mirroring precompute().
+            continue;
+        }
+        let path_beneath_rule = create_path_beneath_rule(&raw_fd, &rule.access);
+        created = created
+            .add_rule(path_beneath_rule)
+            .map_err(std::io::Error::other)?;
+    }
+
+    if restrict_net_connect {
+        for rule in net_rules {
+            created = created
+                .add_rule(NetPort::new(rule.port, AccessNet::ConnectTcp))
+                .map_err(std::io::Error::other)?;
+        }
+    }
+
+    let status = created.restrict_self().map_err(std::io::Error::other)?;
+    if status.ruleset == RulesetStatus::NotEnforced {
+        return Err(std::io::Error::other(
+            "Landlock rules were not enforced by the kernel",
+        ));
+    }
+
+    // Seccomp is rebuilt here rather than serialized across the re-entry — the
+    // BPF program is architecture-specific but otherwise constant, so building
+    // it in-process is simpler and cannot drift from the fork-based path.
+    apply_seccomp_filter(&build_seccomp_filter())?;
+
+    Ok(())
+}
+
+/// Build a `PathBeneath` rule carrying the **full** access-rights set implied
+/// by `access`, independent of the running kernel's ABI.
+///
+/// # Why no ABI branching here
+///
+/// The rule is always added to a ruleset built by [`build_best_effort_ruleset`]
+/// under [`CompatLevel::BestEffort`](landlock::CompatLevel::BestEffort). The
+/// `landlock` crate performs a per-rule compatibility pass at `add_rule()`
+/// time: rights the kernel does not support (Refer on < v2, Truncate on < v3,
+/// IoctlDev on < v5) are silently stripped from *this* rule. Declaring the
+/// maximum set and letting the crate downgrade is exactly the best-effort
+/// pattern, and keeps this function free of `abi_version` comparisons.
+///
+/// The consistency check the crate runs uses the ruleset's *requested* handled
+/// access (`AccessFs::from_all(ABI::V6)`), which is a superset of everything
+/// set below, so no rule is ever rejected here.
 #[cfg(target_os = "linux")]
 fn create_path_beneath_rule<'fd>(
-    abi_version: ABI,
     raw_fd: &'fd RawFd,
     access: &FsAccess,
 ) -> PathBeneath<BorrowedFd<'fd>> {
@@ -1070,35 +1445,32 @@ fn create_path_beneath_rule<'fd>(
     };
 
     if access.write {
-        let mut write_flags = AccessFs::WriteFile
+        access_flags |= AccessFs::WriteFile
             | AccessFs::RemoveDir
             | AccessFs::RemoveFile
             | AccessFs::MakeDir
             | AccessFs::MakeReg
             | AccessFs::MakeSym
             | AccessFs::MakeFifo
-            | AccessFs::MakeSock;
-        if abi_version >= ABI::V2 {
-            // Refer controls rename()/link() across different Landlock
-            // domains. Without it, build tools (cargo, git) that move
-            // files between directories would fail.
-            write_flags |= AccessFs::Refer;
-        }
-        if abi_version >= ABI::V3 {
-            write_flags |= AccessFs::Truncate;
-        }
-        access_flags |= write_flags;
+            | AccessFs::MakeSock
+            // Refer (v2): rename()/link() across Landlock domains — build tools
+            // (cargo, git) moving files between directories need it.
+            // Truncate (v3): truncate()/ftruncate() and O_TRUNC opens.
+            // Both are best-effort-stripped on kernels that predate them.
+            | AccessFs::Refer
+            | AccessFs::Truncate;
     }
 
     if access.execute {
         access_flags |= AccessFs::Execute;
     }
 
-    if access.ioctl && abi_version >= ABI::V5 {
-        // Landlock ABI v5 (kernel ≥ 6.8) enforces IOCTL_DEV for character
-        // and block devices. Grant it for device paths so tcsetattr() on
-        // /dev/tty and /dev/pts/* succeeds — without this, raw mode fails,
-        // the terminal stays in cooked/echo mode and Copilot's TUI hangs.
+    if access.ioctl {
+        // IoctlDev (v5, kernel ≥ 6.8) enforces ioctl() on character/block
+        // devices. Grant it for device paths so tcsetattr() on /dev/tty and
+        // /dev/pts/* succeeds — without it raw mode fails, the terminal stays
+        // in cooked/echo mode and Copilot's TUI hangs. Best-effort-stripped on
+        // kernels < 6.8 where the right does not exist.
         access_flags |= AccessFs::IoctlDev;
     }
 
@@ -1201,23 +1573,27 @@ mod tests {
             home_dir,
             extra_read: &[],
             extra_write: &[],
+            extra_socket: &[],
             extra_deny: &[],
             existing_home_tool_dirs: None,
             existing_app_dirs: None,
             extra_ports: &[],
             localhost_ports: &[],
             proxy_port: None,
+            proxy_forced: false,
             allow_env_files: false,
             allow_localhost_any: false,
             scratch_dir: None,
             allow_tmp_exec: false,
             copilot_install_dir: None,
             java_home: None,
+            dotnet_root: None,
             git_hooks_path: None,
             git_common_dir: None,
             allow_gpg_signing: false,
             deny_clipboard: false,
             allow_jvm_attach: false,
+            allow_msbuild: false,
             allow_docker: false,
             electron_app_dir: None,
             agent: crate::agent::Agent::Copilot,
@@ -1225,6 +1601,7 @@ mod tests {
             allow_cache_exec: &[],
             allow_cache_exec_any: false,
             allow_browser: false,
+            use_bubblewrap: None,
         }
     }
 
@@ -1296,6 +1673,139 @@ mod tests {
                 "DENIED_HOME_SUBPATHS file {file} should NOT have a direct Landlock rule"
             );
         }
+    }
+
+    #[test]
+    fn cache_exec_subdir_grants_execute_on_that_subdir() {
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let subdirs = vec!["ms-playwright".to_string()];
+        let mut config = test_config(&project, &home);
+        config.allow_cache_exec = &subdirs;
+        let policy = generate_policy(&config);
+
+        let target = home.join(".cache/ms-playwright");
+        let rule = policy
+            .fs_rules
+            .iter()
+            .find(|r| r.path == target)
+            .expect("~/.cache/ms-playwright should be in the ruleset");
+        assert!(rule.access.execute, "cache-exec subdir must grant execute");
+        assert!(rule.access.read);
+        assert!(rule.access.write);
+
+        // The rest of ~/.cache stays non-executable: the plain .cache HOME_TOOL_DIR
+        // rule grants read+write only.
+        let cache_rule = policy
+            .fs_rules
+            .iter()
+            .find(|r| r.path == home.join(".cache"))
+            .expect(".cache should still be in ruleset");
+        assert!(
+            !cache_rule.access.execute,
+            "the broad ~/.cache rule must NOT grant execute"
+        );
+    }
+
+    #[test]
+    fn cache_exec_supports_nested_subdir() {
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let subdirs = vec!["ms-playwright/chromium-1217".to_string()];
+        let mut config = test_config(&project, &home);
+        config.allow_cache_exec = &subdirs;
+        let policy = generate_policy(&config);
+
+        let target = home.join(".cache/ms-playwright/chromium-1217");
+        assert!(
+            policy
+                .fs_rules
+                .iter()
+                .any(|r| r.path == target && r.access.execute),
+            "nested cache-exec subdir should grant execute"
+        );
+    }
+
+    #[test]
+    fn cache_exec_any_grants_execute_on_whole_cache() {
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let mut config = test_config(&project, &home);
+        config.allow_cache_exec_any = true;
+        let policy = generate_policy(&config);
+
+        let target = home.join(".cache");
+        assert!(
+            policy
+                .fs_rules
+                .iter()
+                .any(|r| r.path == target && r.access.execute),
+            "allow_cache_exec_any should grant execute on the whole ~/.cache tree"
+        );
+    }
+
+    #[test]
+    fn cache_exec_rejects_path_traversal() {
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        // A crafted subdir must not grant execute outside ~/.cache. On Linux the
+        // kernel resolves `..` at open() time, so an unfiltered value like
+        // "../../bin" would otherwise escape the cache dir.
+        let subdirs = vec![
+            "../../bin".to_string(),
+            "..".to_string(),
+            "/etc".to_string(),
+            "foo/../../bar".to_string(),
+        ];
+        // Baseline: identical config with no cache-exec entries.
+        let baseline = generate_policy(&test_config(&project, &home));
+        let baseline_exec = baseline
+            .fs_rules
+            .iter()
+            .filter(|r| r.access.execute)
+            .count();
+
+        let mut config = test_config(&project, &home);
+        config.allow_cache_exec = &subdirs;
+        let policy = generate_policy(&config);
+
+        // Every traversal entry must be rejected, so no *new* executable rule is
+        // added beyond the baseline. This proves the guard actually drops the
+        // crafted subdirs rather than the assertions passing vacuously.
+        let exec_count = policy.fs_rules.iter().filter(|r| r.access.execute).count();
+        assert_eq!(
+            exec_count, baseline_exec,
+            "traversal subdirs must not add any executable rule"
+        );
+
+        for rule in &policy.fs_rules {
+            // No executable rule may resolve outside ~/.cache because of these entries.
+            if rule.access.execute {
+                assert!(
+                    !rule.path.to_string_lossy().contains(".."),
+                    "traversal subdir must not produce an executable rule: {:?}",
+                    rule.path
+                );
+                assert_ne!(
+                    rule.path,
+                    PathBuf::from("/etc"),
+                    "absolute subdir must not produce an executable rule on /etc"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_safe_cache_subdir_accepts_and_rejects() {
+        assert!(is_safe_cache_subdir("ms-playwright"));
+        assert!(is_safe_cache_subdir("ms-playwright/chromium-1217"));
+        assert!(is_safe_cache_subdir("pnpm/dlx"));
+        assert!(!is_safe_cache_subdir(""));
+        assert!(!is_safe_cache_subdir(".."));
+        assert!(!is_safe_cache_subdir("../etc"));
+        assert!(!is_safe_cache_subdir("foo/../../bar"));
+        assert!(!is_safe_cache_subdir("/etc"));
+        assert!(!is_safe_cache_subdir("."));
     }
 
     #[test]
@@ -1408,6 +1918,26 @@ mod tests {
     }
 
     #[test]
+    fn extra_socket_paths_added() {
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let extra = vec![PathBuf::from("/var/run/custom.sock")];
+        let mut config = test_config(&project, &home);
+        config.extra_socket = &extra;
+        let policy = generate_policy(&config);
+
+        let rule = policy
+            .fs_rules
+            .iter()
+            .find(|r| r.path == Path::new("/var/run/custom.sock"))
+            .expect("extra socket path should be in rules");
+        assert!(rule.access.read);
+        assert!(rule.access.write);
+        assert!(!rule.access.execute);
+        assert!(!rule.access.ioctl);
+    }
+
+    #[test]
     fn extra_write_paths_added() {
         let project = PathBuf::from("/home/user/project");
         let home = PathBuf::from("/home/user");
@@ -1434,6 +1964,99 @@ mod tests {
         let policy = generate_policy(&config);
 
         assert!(policy.net_rules.iter().any(|r| r.port == 8080));
+    }
+
+    #[test]
+    fn default_path_seeds_443() {
+        // Regression guard: with proxy_forced=false the default path must still
+        // seed the 443 allowance exactly as before #53.
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let config = test_config(&project, &home);
+        assert!(!config.proxy_forced);
+        let policy = generate_policy(&config);
+
+        assert!(policy.net_rules.iter().any(|r| r.port == 443));
+    }
+
+    #[test]
+    fn proxy_forced_drops_443_and_allows_only_proxy_port() {
+        // #53: with proxy_forced=true the ONLY allowed egress port must be the
+        // proxy port — 443 must NOT be seeded, so direct HTTPS is kernel-denied
+        // and all traffic is forced through the proxy.
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let mut config = test_config(&project, &home);
+        config.proxy_forced = true;
+        config.proxy_port = Some(8080);
+        let policy = generate_policy(&config);
+
+        assert!(policy.net_rules.iter().any(|r| r.port == 8080));
+        assert!(
+            !policy.net_rules.iter().any(|r| r.port == 443),
+            "proxy_forced must not seed the 443 rule"
+        );
+    }
+
+    #[test]
+    fn proxy_forced_without_port_fails_closed_no_443() {
+        // Defensive fail-closed: proxy_forced with no proxy port is a
+        // contradiction the orchestration prevents, but we must still produce a
+        // deny (no 443) policy rather than silently re-adding 443.
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let mut config = test_config(&project, &home);
+        config.proxy_forced = true;
+        config.proxy_port = None;
+        let policy = generate_policy(&config);
+
+        assert!(
+            !policy.net_rules.iter().any(|r| r.port == 443),
+            "fail-closed: proxy_forced without a port must not re-add 443"
+        );
+    }
+
+    #[test]
+    fn generate_policy_records_proxy_forced_flag() {
+        // The proxy_forced flag must reach the policy so precompute() can
+        // fail closed on kernels that can't enforce net restriction (#53).
+        let project = PathBuf::from("/home/user/project");
+        let home = PathBuf::from("/home/user");
+        let mut config = test_config(&project, &home);
+        config.proxy_forced = true;
+        config.proxy_port = Some(8080);
+        assert!(generate_policy(&config).proxy_forced);
+
+        let mut config2 = test_config(&project, &home);
+        config2.proxy_forced = false;
+        assert!(!generate_policy(&config2).proxy_forced);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_forced_fails_closed_below_abi_v4() {
+        // #53: on kernels < 6.7 (ABI < v4) ConnectTcp is unavailable, so kernel
+        // egress cannot be locked to the proxy port. proxy_forced must then
+        // refuse to launch rather than warn-and-continue with open networking.
+        for abi in [ABI::V1, ABI::V2, ABI::V3] {
+            assert!(
+                check_proxy_forced_enforceable(true, abi, true).is_err(),
+                "proxy_forced must fail closed on ABI {abi} (< v4)"
+            );
+        }
+        // ABI v4+ can enforce, so proxy_forced is allowed.
+        assert!(check_proxy_forced_enforceable(true, ABI::V4, true).is_ok());
+        assert!(check_proxy_forced_enforceable(true, ABI::V5, true).is_ok());
+        // Non-forced mode is never gated — old kernels keep warn-and-continue.
+        assert!(check_proxy_forced_enforceable(false, ABI::V1, true).is_ok());
+        // Defense in depth: proxy_forced with net restriction disabled
+        // (allow_localhost_any) fails closed even on a capable kernel.
+        assert!(
+            check_proxy_forced_enforceable(true, ABI::V5, false).is_err(),
+            "proxy_forced must fail closed when net restriction is disabled"
+        );
+        // Non-forced with restriction disabled is fine.
+        assert!(check_proxy_forced_enforceable(false, ABI::V5, false).is_ok());
     }
 
     #[test]
@@ -1569,7 +2192,7 @@ mod tests {
     fn copilot_install_dir_gets_read_exec() {
         let project = PathBuf::from("/home/user/project");
         let home = PathBuf::from("/home/user");
-        let install_dir = PathBuf::from("/home/user/.cache/copilot/pkg/linux-x64");
+        let install_dir = PathBuf::from("/home/user/.cache/copilot/pkg");
         let mut config = test_config(&project, &home);
         config.copilot_install_dir = Some(&install_dir);
         let policy = generate_policy(&config);
@@ -2101,6 +2724,7 @@ mod tests {
             ],
             net_rules: vec![],
             restrict_net_connect: false,
+            proxy_forced: false,
             home_dir: PathBuf::from("/tmp/test-home"),
         };
 
@@ -2123,5 +2747,47 @@ mod tests {
             1,
             "/tmp should be pre-opened; /proc/self must not be"
         );
+    }
+
+    /// The best-effort ruleset must build successfully on any kernel that
+    /// reports Landlock support: it hard-requires only the v1 filesystem
+    /// baseline and downgrades every higher-ABI right. If this ever fails on a
+    /// Landlock-capable kernel, the sandbox would refuse to run — proving the
+    /// hard-required v1 baseline is the *only* gate, not a specific ABI.
+    ///
+    /// Kernel-dependent, so gated behind availability: environments without
+    /// Landlock (older kernels, some CI sandboxes) skip rather than fail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn best_effort_ruleset_builds_when_landlock_available() {
+        if available_abi_version().is_none() {
+            return; // Landlock unavailable here — nothing to assert.
+        }
+        // Both the network-restricted and the localhost-any (no ConnectTcp)
+        // shapes must construct without a hard error.
+        build_best_effort_ruleset(true).expect("net-restricted ruleset should build");
+        build_best_effort_ruleset(false).expect("fs-only ruleset should build");
+    }
+
+    /// `available_abi_version()` and `check_availability()` must agree: the
+    /// single-syscall probe backs both, and the reported version stays within
+    /// the range this build understands (v1..=v6).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn available_abi_version_agrees_with_check_availability() {
+        match check_availability() {
+            Ok(_) => {
+                let v = available_abi_version()
+                    .expect("available_abi_version must be Some when check_availability is Ok");
+                assert!(
+                    (1..=6).contains(&v),
+                    "reported ABI version {v} must be within the supported range"
+                );
+            }
+            Err(_) => assert!(
+                available_abi_version().is_none(),
+                "available_abi_version must be None when Landlock is unavailable"
+            ),
+        }
     }
 }

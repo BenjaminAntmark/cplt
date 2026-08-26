@@ -27,6 +27,7 @@ pub fn repo_key_target(key_info: &ConfigKeyInfo) -> Option<RepoKeyTarget> {
         // Propose booleans
         ("sandbox", "allow_localhost_any") => Some(RepoKeyTarget::ProposeBool),
         ("sandbox", "allow_jvm_attach") => Some(RepoKeyTarget::ProposeBool),
+        ("sandbox", "allow_msbuild") => Some(RepoKeyTarget::ProposeBool),
         ("sandbox", "allow_docker") => Some(RepoKeyTarget::ProposeBool),
         ("sandbox", "allow_tmp_exec") => Some(RepoKeyTarget::ProposeBool),
         ("sandbox", "allow_gpg_signing") => Some(RepoKeyTarget::ProposeBool),
@@ -55,9 +56,17 @@ pub fn repo_key_target(key_info: &ConfigKeyInfo) -> Option<RepoKeyTarget> {
 /// Keys that are valid in repo config but rejected — provides clear error messages.
 pub fn repo_key_rejection_reason(key_info: &ConfigKeyInfo) -> &'static str {
     match (key_info.section, key_info.key) {
+        ("sandbox", "preset") => {
+            "composes multiple dangerous permissions (docker, tmp exec, ...) — \
+             a repo must request individual keys so each can be reviewed and trusted"
+        }
         ("sandbox", "quiet") => "controls local CLI output, not project sandbox policy",
         ("sandbox", "validate") => "controls local validation behavior, not project policy",
         ("sandbox", "scratch_dir") => "controls local temp handling, not project policy",
+        ("sandbox", "audit") => "controls local CLI output, not project sandbox policy",
+        ("sandbox", "use_bubblewrap") => {
+            "depends on bwrap being installed locally, not project policy"
+        }
         ("sandbox", "inherit_env") => {
             "too dangerous for repo config — would affect all team members"
         }
@@ -67,6 +76,7 @@ pub fn repo_key_rejection_reason(key_info: &ConfigKeyInfo) -> &'static str {
             "too dangerous for repo config — would affect all team members"
         }
         ("proxy", "enabled") => "proxy settings are machine-specific, not project policy",
+        ("proxy", "forced") => "proxy settings are machine-specific, not project policy",
         ("proxy", "port") => "proxy port is machine-specific, not project policy",
         ("proxy", "log_file") => "log paths are machine-specific, not project policy",
         ("proxy", "log_level") => "log level is a personal preference, not project policy",
@@ -75,6 +85,24 @@ pub fn repo_key_rejection_reason(key_info: &ConfigKeyInfo) -> &'static str {
         }
         ("proxy", "allowed_domains") => {
             "domain lists are machine-specific paths, not project policy"
+        }
+        ("proxy", "default_allowlist") => "proxy settings are machine-specific, not project policy",
+        // Blocklist subscriptions (issue #144) are GLOBAL-only: a malicious repo
+        // must not be able to point cplt at an attacker-controlled list. The
+        // repo config schema has no [proxy] table, so a `.cplt.toml` cannot even
+        // express these — this mirrors proxy.forced's rejection for the
+        // `config set --repo` path.
+        ("proxy", "subscriptions")
+        | ("proxy", "subscriptions.blocklists")
+        | ("proxy", "subscriptions.refresh") => {
+            "subscription sources are machine/network-specific and security-sensitive, \
+             not project policy — a repo must not be able to add a subscription"
+        }
+        ("proxy", "upstream") => {
+            "the corporate proxy is machine/network-specific, not project policy"
+        }
+        ("proxy", "upstream_no_proxy") => {
+            "the corporate proxy is machine/network-specific, not project policy"
         }
         _ => "not supported in repo config",
     }

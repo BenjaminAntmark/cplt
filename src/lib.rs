@@ -5,15 +5,20 @@
 //! with a filtering CONNECT proxy for network control.
 
 pub mod agent;
+pub mod audit;
+pub mod check;
 pub mod config;
 pub mod detect;
 pub mod discover;
 pub mod gh_proxy;
+pub mod gradle_init;
 pub mod init;
 pub mod proxy;
 pub mod repo_config;
 pub mod sandbox;
 pub mod scratch;
+pub mod settings;
+pub mod subscriptions;
 pub mod trust;
 pub mod ui;
 pub mod update;

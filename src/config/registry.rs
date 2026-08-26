@@ -11,6 +11,7 @@ use super::validation::suggest_key;
 pub enum ConfigValueType {
     Bool,
     U16,
+    U64,
     Str,
     U16Array,
     StrArray,
@@ -50,6 +51,14 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
     },
     ConfigKeyInfo {
         section: "proxy",
+        key: "forced",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "false",
+        description: "Force all egress through the proxy: make the proxy mandatory and restrict kernel-level egress to the proxy port only (no direct *:443). Fails closed if the proxy cannot start.",
+    },
+    ConfigKeyInfo {
+        section: "proxy",
         key: "port",
         value_type: ConfigValueType::U16,
         dangerous: false,
@@ -74,6 +83,14 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
     },
     ConfigKeyInfo {
         section: "proxy",
+        key: "default_allowlist",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "false",
+        description: "Fail-closed networking (opt-in): restrict egress to the agent's built-in default allowlist (e.g. GitHub Copilot infrastructure + package registries) merged with allowed_domains; block all other domains. Override for one run with --allow-all-domains.",
+    },
+    ConfigKeyInfo {
+        section: "proxy",
         key: "log_file",
         value_type: ConfigValueType::Str,
         dangerous: false,
@@ -87,6 +104,30 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         dangerous: false,
         default_display: "none",
         description: "Stderr verbosity for proxy events: \"none\" (silent), \"error\" (DNS/connect failures), \"blocked\" (errors + blocked connections), \"all\" (everything including CONNECTED).",
+    },
+    ConfigKeyInfo {
+        section: "proxy",
+        key: "timeout",
+        value_type: ConfigValueType::U64,
+        dangerous: false,
+        default_display: "60",
+        description: "Proxy read/write timeout in seconds. Increase for slow upstream connections.",
+    },
+    ConfigKeyInfo {
+        section: "proxy",
+        key: "upstream",
+        value_type: ConfigValueType::Str,
+        dangerous: false,
+        default_display: "",
+        description: "Upstream (corporate) proxy URL to forward CONNECT tunnels through, e.g. \"http://corporate-proxy.example.com:8080\". cplt still enforces all domain filtering, logging, and port checks before forwarding. Optional basic-auth userinfo is supported; only the http scheme is supported.",
+    },
+    ConfigKeyInfo {
+        section: "proxy",
+        key: "upstream_no_proxy",
+        value_type: ConfigValueType::StrArray,
+        dangerous: false,
+        default_display: "[]",
+        description: "Hosts that BYPASS the upstream proxy and are connected to directly (like NO_PROXY). Only meaningful with proxy.upstream. Suffix matching: \"example.com\" covers all subdomains; CIDR/IP ranges are NOT honored. Merged additively with the ambient NO_PROXY/no_proxy environment. All of cplt's domain/port/SSRF filtering still applies — so an internal host that resolves to a private IP is BLOCKED (403) unless you ALSO add it to proxy.allow_private_domains.",
     },
     ConfigKeyInfo {
         section: "proxy",
@@ -112,6 +153,14 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         dangerous: false,
         default_display: "[]",
         description: "Extra directories to allow write access (use sparingly — project dir is already writable).",
+    },
+    ConfigKeyInfo {
+        section: "allow",
+        key: "socket",
+        value_type: ConfigValueType::StrArray,
+        dangerous: false,
+        default_display: "[]",
+        description: "Unix socket paths to allow access to.",
     },
     ConfigKeyInfo {
         section: "allow",
@@ -153,7 +202,15 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         value_type: ConfigValueType::Str,
         dangerous: false,
         default_display: "",
-        description: "Preferred AI coding agent (copilot, opencode, gemini, antigravity, pi, shell). Auto-detected from PATH if not set.",
+        description: "Preferred AI coding agent (copilot, opencode, gemini, antigravity, pi, claude, shell). Auto-detected from PATH if not set.",
+    },
+    ConfigKeyInfo {
+        section: "sandbox",
+        key: "preset",
+        value_type: ConfigValueType::Str,
+        dangerous: false,
+        default_display: "standard",
+        description: "Security posture baseline: \"strict\" (all toggles off AND gh_guard + git_guard + proxy.forced ON — locked down), \"standard\" (default, no-op), \"permissive\", or \"full-trust\". Only strict enables the guards/forced proxy; the others leave them at default. Individual keys/flags override it.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -229,6 +286,22 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
     },
     ConfigKeyInfo {
         section: "sandbox",
+        key: "audit",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "true",
+        description: "Print the post-session project-change audit report (net file changes vs a pinned baseline commit). Suppressed by quiet.",
+    },
+    ConfigKeyInfo {
+        section: "sandbox",
+        key: "use_bubblewrap",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "auto-detect",
+        description: "Linux only: wrap the sandbox in Bubblewrap namespaces (PID/IPC/UTS/cgroup/user + private /tmp) for defense-in-depth. Unset = auto-detect with fallback to Landlock-only.",
+    },
+    ConfigKeyInfo {
+        section: "sandbox",
         key: "quiet",
         value_type: ConfigValueType::Bool,
         dangerous: false,
@@ -250,6 +323,22 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
         dangerous: false,
         default_display: "false",
         description: "Allow JVM Attach API unix sockets for ByteBuddy/MockK/Mockito inline mocking.",
+    },
+    ConfigKeyInfo {
+        section: "sandbox",
+        key: "allow_msbuild",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "false",
+        description: "Allow MSBuild worker-node unix sockets for `dotnet build` (not the persistent MSBuild Server).",
+    },
+    ConfigKeyInfo {
+        section: "sandbox",
+        key: "gradle_init",
+        value_type: ConfigValueType::Bool,
+        dangerous: false,
+        default_display: "false",
+        description: "Install a cplt-managed Gradle init script in the Gradle user home ($GRADLE_USER_HOME/init.d/ or ~/.gradle/init.d/cplt-sandbox.gradle) that applies the preferIPv4Stack workaround inside the sandbox. Inert outside sandbox builds.",
     },
     ConfigKeyInfo {
         section: "sandbox",
@@ -440,6 +529,12 @@ pub(super) const CONFIG_KEYS: &[ConfigKeyInfo] = &[
     },
 ];
 
+/// Returns all registered config keys. Used by tests to ensure every key is
+/// covered by `config show` output and other config commands.
+pub fn all_config_keys() -> &'static [ConfigKeyInfo] {
+    CONFIG_KEYS
+}
+
 /// Look up a config key by "section.key" dotted notation.
 pub fn lookup_key(dotted: &str) -> Result<&'static ConfigKeyInfo, ConfigError> {
     let (section, key) = dotted.split_once('.').ok_or_else(|| {
@@ -473,6 +568,7 @@ pub(super) fn type_label(vt: ConfigValueType) -> &'static str {
     match vt {
         ConfigValueType::Bool => "bool",
         ConfigValueType::U16 => "integer (1-65535)",
+        ConfigValueType::U64 => "integer",
         ConfigValueType::Str => "string",
         ConfigValueType::U16Array => "integer array",
         ConfigValueType::StrArray => "string array",
@@ -488,6 +584,7 @@ mod tests {
     fn lookup_key_valid_keys() {
         assert!(lookup_key("sandbox.quiet").is_ok());
         assert!(lookup_key("sandbox.allow_jvm_attach").is_ok());
+        assert!(lookup_key("sandbox.allow_msbuild").is_ok());
         assert!(lookup_key("proxy.port").is_ok());
         assert!(lookup_key("allow.ports").is_ok());
         assert!(lookup_key("deny.paths").is_ok());

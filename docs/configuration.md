@@ -1,8 +1,21 @@
 # Configuration
 
+## How cplt config works
+
+cplt reads config in this order:
+
+1. CLI flags for the current run
+2. `~/.config/cplt/config.toml` (or `CPLT_CONFIG`)
+3. built-in defaults
+
+List values are merged, so repeated `cplt config set` commands accumulate for
+`allow.read`, `allow.write`, `allow.ports`, `allow.localhost`, and `deny.paths`.
+
 ## Quick setup
 
-Use `cplt config set` to configure cplt without editing files:
+Use `cplt settings` to browse and change settings interactively. It stages edits,
+shows their source and security impact, and writes validated TOML atomically. Use
+`cplt config set` for scripts, CI, or a direct non-interactive edit:
 
 ```bash
 cplt config set sandbox.quiet true
@@ -12,6 +25,141 @@ cplt config set allow.ports 8080
 cplt config set gh_guard.enabled true
 cplt config set git_guard.enabled true
 ```
+
+If your startup command is getting long, move repeated flags into config.
+For your personal machine setup, use global config (no `--repo`):
+
+```bash
+cplt config set sandbox.allow_localhost_any true
+cplt config set sandbox.allow_docker true
+cplt config set sandbox.allow_jvm_attach true
+cplt config set allow.read ~/.gitconfig
+cplt config set allow.read ~/code/work/.gitconfig-nav
+```
+
+That translates a one-off command like:
+
+```bash
+cplt --allow-localhost-any --allow-docker --allow-jvm-attach \
+  --allow-read ~/.gitconfig --allow-read ~/code/work/.gitconfig-nav
+```
+
+into saved config:
+
+- `sandbox.allow_localhost_any` for tools that spin up random localhost ports
+- `sandbox.allow_docker` for Gradle/Testcontainers/Docker access
+- `sandbox.allow_jvm_attach` for Gradle daemon, MockK, and Mockito inline mocking
+- `allow.read` for host files the agent should always be able to inspect
+
+Use `cplt config explain` to see what a key does and how to set it.
+
+## Policy presets
+
+Instead of toggling individual flags, pick a named **preset** — a security
+*posture* that sets a baseline for the five sandbox toggles **and** the safety
+features (`gh_guard`, `git_guard`, forced-proxy egress, fail-closed domain
+allowlist) with one flag or key:
+
+```bash
+cplt --preset strict       # full lockdown: toggles off + guards + forced proxy + domain allowlist on
+cplt --preset standard     # the current defaults (no-op baseline)
+cplt --preset permissive   # localhost + tmp exec + lifecycle scripts on
+cplt --preset full-trust   # everything on (docker, env files, tmp exec, localhost, lifecycle)
+```
+
+Or in config:
+
+```toml
+[sandbox]
+preset = "standard"
+```
+
+| Preset | localhost (`allow_localhost_any`) | env files (`allow_env_files`) | tmp exec (`allow_tmp_exec`) | docker (`allow_docker`) | lifecycle (`allow_lifecycle_scripts`) | `gh_guard` | `git_guard` | `proxy.forced` | `proxy.default_allowlist` |
+|--------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `strict` | off | off | off | off | off | **on** | **on** | **on** | **on** |
+| `standard` | off | off | off¹ | off | off | off | off | off | off |
+| `permissive` | **on** | off | **on** | off | **on** | off | off | off | off |
+| `full-trust` | **on** | **on** | **on** | **on** | **on** | off | off | off | off |
+
+¹ `standard` leaves the per-session scratch directory on (the default), which is
+what most tools need — `allow_tmp_exec` (raw `/tmp` exec) stays off. `standard`
+is identical to cplt's hardcoded defaults, so omitting `--preset` behaves exactly
+like `--preset standard`.
+
+**Only `strict` enables the safety features — a full network lockdown.** It hardens
+the dimensions that matter most: `gh_guard` (gate GitHub traffic), `git_guard`
+(block push/force-push), `proxy.forced` (mandatory proxy, kernel egress locked to
+it), and `proxy.default_allowlist` (fail-closed domain filtering — only the agent's
+built-in allowlist plus any `allowed_domains` resolve, everything else is blocked).
+Forced egress and the domain allowlist are orthogonal and compose: the kernel pins
+egress to the proxy, and the proxy then filters domains. `standard`, `permissive`,
+and `full-trust` all leave those four at their default (off), so selecting them
+changes nothing about guards, forced egress, or the allowlist. `strict` enables
+only *safety* features, so `config set sandbox.preset strict` needs no `--force`
+(unlike `permissive`/`full-trust`, which weaken the sandbox). Opt into strict but
+keep the network open with `--allow-all-domains` (or `proxy.default_allowlist =
+false`), which overrides just the allowlist — explicit off wins over the baseline.
+
+**Precedence — the preset is only a baseline.** An explicit individual flag or
+config value always overrides the preset, whichever source the preset came from:
+
+```bash
+# permissive baseline, but keep tmp exec blocked:
+cplt --preset permissive --no-allow-tmp-exec
+
+# strict baseline, but allow docker just for this run:
+cplt --preset strict --allow-docker
+```
+
+The resolution order for each toggle is: **explicit CLI flag → explicit config
+value → preset baseline → hardcoded default (off)**. The preset itself resolves
+CLI (`--preset`) over config (`[sandbox] preset`). Each preset-controlled flag has
+a matching `--no-…` form (`--no-allow-localhost-any`, `--no-allow-env-files`,
+`--no-allow-tmp-exec`, `--no-allow-docker`, `--no-allow-lifecycle-scripts`) so you
+can opt a single toggle out of a permissive/full-trust baseline.
+
+Presets are **global-only** — they cannot be requested from a repo `.cplt.toml`,
+because a single preset would silently pull in several dangerous permissions and
+defeat per-key trust review. A repo must propose individual keys instead.
+
+Use **repo config + trust** for project-specific sandbox permissions that
+belong to the repository, and **global config** for machine-specific paths:
+
+- `.cplt.toml` + `cplt trust` for `sandbox.allow_jvm_attach`, `sandbox.allow_msbuild`,
+  `sandbox.allow_docker`, `sandbox.allow_localhost_any`, `allow.ports`
+- `~/.config/cplt/config.toml` for `allow.read ~/.gitconfig` and other
+  host-specific file paths
+
+### Global-only settings
+
+These settings are **not supported in `.cplt.toml`** because they are machine-
+specific or local CLI preferences. `cplt config set --repo <key>` rejects them
+with an explanation — set them in `~/.config/cplt/config.toml` instead:
+
+| Key | Why |
+|---|---|
+| `sandbox.preset` | composes several dangerous permissions into one baseline — a repo must request individual keys so each is reviewed and trusted separately |
+| `sandbox.agent` | preferred agent depends on what's installed locally |
+| `sandbox.quiet` | local output preference |
+| `sandbox.yes` | local prompt-skip preference |
+| `sandbox.validate` | local launch behavior |
+| `sandbox.scratch_dir` | local temp handling |
+| `sandbox.use_bubblewrap` | depends on bwrap being installed on the machine |
+| `sandbox.pass_env` | machine-specific env passthrough |
+| `sandbox.inherit_env` | local debug-only behavior |
+| `sandbox.allow_cache_exec` | cache paths differ per machine |
+| `sandbox.allow_cache_exec_any` | too broad for repo policy |
+| `proxy.enabled` | local proxy preference |
+| `proxy.forced` | forcing all egress through the proxy is a local security preference, not project policy |
+| `proxy.port` | port conflicts are machine-specific |
+| `proxy.log_file` | local log path |
+| `proxy.log_level` | local verbosity preference |
+| `proxy.timeout` | local network condition preference |
+| `proxy.blocked_domains` | local path to a blocklist file |
+| `proxy.allowed_domains` | local path to an allowlist file |
+| all `[gh_guard]` keys | guard policy is configured globally, not per-repo |
+| all `[git_guard]` keys | guard policy is configured globally, not per-repo |
+| all `[audit]` keys | audit destination/level is a local concern |
 
 For project-specific settings (committed to `.cplt.toml`):
 
@@ -44,7 +192,7 @@ cplt config validate                      # check for syntax errors and unknown 
 The config file lives at `~/.config/cplt/config.toml`. You can create a starter template with:
 
 ```bash
-cplt --init-config
+cplt config init
 ```
 
 This creates a commented template at `~/.config/cplt/config.toml`:
@@ -52,11 +200,16 @@ This creates a commented template at `~/.config/cplt/config.toml`:
 ```toml
 [proxy]
 # enabled = true             # Default: true — disable with --no-proxy or set false
+# forced = false             # Default: false (opt-in). Force ALL egress through the proxy:
+#                            # restrict kernel egress to the proxy port (no direct *:443),
+#                            # closing the raw-socket / env-unset bypass. Fails closed if the
+#                            # proxy can't start; conflicts with proxy.enabled = false. See docs/proxy.md
 # port = 0                   # Default: 0 (OS-assigned ephemeral port)
 # blocked_domains = "~/.config/cplt/blocked-domains.txt"
 # allowed_domains = "~/.config/cplt/allowed-domains.txt"
 # log_file = "~/.config/cplt/proxy.log"
 # log_level = "none"             # Stderr verbosity: none, error, blocked, all
+# timeout = 60                   # Proxy read/write timeout in seconds
 # allow_private_domains = ["intern.nav.no"]  # Allow internal/intranet domains to resolve to private IPs
 
 [sandbox]
@@ -66,6 +219,7 @@ This creates a commented template at `~/.config/cplt/config.toml`:
 # allow_lifecycle_scripts = false
 # allow_gpg_signing = false    # Allow GPG commit signing (see SECURITY.md)
 # allow_jvm_attach = false     # Allow JVM Attach API unix sockets (MockK, Mockito)
+# allow_msbuild = false        # Allow MSBuild worker-node unix sockets (dotnet build)
 # allow_localhost_any = false
 # scratch_dir = true           # On by default; set false to disable
 # allow_tmp_exec = false       # Dangerous — prefer scratch_dir

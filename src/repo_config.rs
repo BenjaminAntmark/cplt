@@ -39,11 +39,22 @@ pub struct DenySection {
 }
 
 /// Expansive keys — relax the sandbox. Require user trust approval.
+///
+/// Note: policy presets (`sandbox.preset`) are intentionally NOT proposable
+/// here. A preset composes several dangerous permissions at once (docker, tmp
+/// exec, ...) into a single opaque baseline, which would defeat the per-key
+/// trust review. Repos must request individual keys so each is reviewed and
+/// trusted on its own. `deny_unknown_fields` rejects a stray `preset` key.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProposeSection {
     pub allow_localhost_any: Option<bool>,
     pub allow_jvm_attach: Option<bool>,
+    pub allow_msbuild: Option<bool>,
+    /// Propose installing the cplt-managed Gradle init script (see
+    /// `sandbox.gradle_init`). Writes to the Gradle user home, so it goes
+    /// through the same trust review as other sandbox relaxations.
+    pub gradle_init: Option<bool>,
     pub allow_docker: Option<bool>,
     pub allow_tmp_exec: Option<bool>,
     pub allow_gpg_signing: Option<bool>,
@@ -71,6 +82,8 @@ pub struct ProposeAllowSection {
     pub read: Vec<String>,
     #[serde(default)]
     pub write: Vec<String>,
+    #[serde(default)]
+    pub socket: Vec<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]
@@ -193,15 +206,16 @@ fn validate_repo_config(config: &RepoConfig) -> Result<(), String> {
         crate::sandbox::validate_sbpl_path(&PathBuf::from(path))?;
     }
 
-    // Validate proposed read/write paths
+    // Validate proposed read/write/socket paths
     for path in config
         .propose
         .allow
         .read
         .iter()
         .chain(config.propose.allow.write.iter())
+        .chain(config.propose.allow.socket.iter())
     {
-        reject_path_traversal(path, "propose.allow.read/write")?;
+        reject_path_traversal(path, "propose.allow.read/write/socket")?;
         crate::sandbox::validate_sbpl_path(&PathBuf::from(path))?;
     }
 
@@ -248,6 +262,12 @@ pub fn proposed_keys(propose: &ProposeSection) -> Vec<&'static str> {
     if propose.allow_jvm_attach == Some(true) {
         keys.push("allow_jvm_attach");
     }
+    if propose.allow_msbuild == Some(true) {
+        keys.push("allow_msbuild");
+    }
+    if propose.gradle_init == Some(true) {
+        keys.push("gradle_init");
+    }
     if propose.allow_docker == Some(true) {
         keys.push("allow_docker");
     }
@@ -277,6 +297,9 @@ pub fn proposed_keys(propose: &ProposeSection) -> Vec<&'static str> {
     }
     if !propose.allow.write.is_empty() {
         keys.push("allow.write");
+    }
+    if !propose.allow.socket.is_empty() {
+        keys.push("allow.socket");
     }
     if !propose.allow.ports.is_empty() {
         keys.push("allow.ports");

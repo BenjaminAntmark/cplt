@@ -102,12 +102,12 @@ cplt config explain sandbox.scratch_dir
 
 ## Cache exec (Playwright, pnpm dlx, etc.)
 
-Some tools unpack and execute binaries directly from `~/Library/Caches`, which is exec-blocked by default:
+Some tools unpack and execute binaries directly from `~/Library/Caches` (macOS) / `~/.cache` (Linux), which is exec-blocked by default:
 
 | Tool | Cache path | Fix |
 |---|---|---|
-| Playwright (browsers) | `~/Library/Caches/ms-playwright/` | `--allow-cache-exec ms-playwright` |
-| pnpm dlx | `~/Library/Caches/pnpm/dlx/` | `--allow-cache-exec pnpm/dlx` |
+| Playwright (browsers) | `~/Library/Caches/ms-playwright/` · `~/.cache/ms-playwright/` | `--allow-cache-exec ms-playwright` |
+| pnpm dlx | `~/Library/Caches/pnpm/dlx/` · `~/.cache/pnpm/dlx/` | `--allow-cache-exec pnpm/dlx` |
 
 **Fix:**
 
@@ -118,7 +118,14 @@ cplt config set sandbox.allow_cache_exec pnpm/dlx
 
 Or for a single run: `cplt --allow-cache-exec ms-playwright --allow-cache-exec pnpm/dlx`
 
-`--allow-cache-exec-any` opens exec for all of `~/Library/Caches` — use only as a last resort.
+`--allow-cache-exec-any` opens exec for the entire cache tree (`~/Library/Caches` on macOS, `~/.cache` on Linux) — use only as a last resort.
+
+> **Playwright on Linux:** also run Chromium with its own sandbox disabled
+> (`chromiumSandbox: false`, or launch with `--no-sandbox`). cplt's seccomp filter
+> blocks the `unshare`/`setns` syscalls Chromium's nested namespace sandbox needs;
+> cplt's Landlock + seccomp is the enforcing boundary, so the nested sandbox is
+> redundant. The cache-exec subdir is validated to be traversal-free before a
+> Landlock execute rule is granted.
 
 ## Localhost blocking
 
@@ -139,6 +146,12 @@ Localhost outbound is blocked by default, which prevents sandboxed processes fro
 | Next.js/Turbopack build        | ❌ Workers blocked | Use `--allow-localhost-any` (random ephemeral ports) |
 
 **Fix:** Use `cplt config set allow.localhost <PORT>` for specific services, or `cplt config set sandbox.allow_localhost_any true` for build tools that use random ports (Next.js, Vite, esbuild).
+
+## App/build can't reach the network under cplt
+
+When the proxy is on (the default), cplt injects the standard `HTTP(S)_PROXY` env vars into the session so agent traffic can be filtered and logged, and **every** process inherits them — your app, build, and tests, not just the agent. So if something reaches the network fine outside cplt but times out under it, the usual cause is the HTTP client mishandling those proxy env vars (some client versions have shipped proxy-handling regressions — check for a newer patch release), or a domain/port that really is blocked — not cplt refusing all traffic.
+
+cplt doesn't restrict outbound *domains* by default, but the proxy still enforces the port policy, private-IP/localhost safeguards, and any configured allowlist/blocklist. To see what actually happened, run with the proxy log (`--proxy-log <file>` or `--proxy-log-level all`) and look for `BLOCKED` lines: if nothing was blocked the request left cplt and the fault is client-side; `BLOCKED-*` lines mean a port or configured list stopped it — a policy question, not a client bug.
 
 ## Docker and Testcontainers
 
@@ -245,7 +258,7 @@ Certain git operations are blocked to prevent persistence attacks that survive t
 | `git fetch/pull/push` (HTTPS)      | ✅ Works     | Port 443 allowed, `gh auth token` provides credentials            |
 | `git fetch/pull/push` (SSH)        | ❌ Blocked   | SSH agent socket denied — use HTTPS                               |
 | `git config` (local)               | ❌ Blocked   | `.git/config` is write-protected (prevents `url.*.insteadOf` hijacking) |
-| `git config --global`              | ❌ Blocked   | `~/.gitconfig` is read-only                                      |
+| `git config --global`              | ❌ Blocked   | Git config and `~/.gitignore_global` are read-only                 |
 | `git remote set-url`               | ❌ Blocked   | Writes to `.git/config`                                           |
 | `git submodule add`                | ❌ Blocked   | `.gitmodules` is write-protected (supply chain vector)            |
 | Creating git hooks                 | ❌ Blocked   | `.git/hooks/` is write-protected (hooks run unsandboxed)          |
@@ -323,6 +336,26 @@ If all of that works, `cplt --allow-gpg-signing` will work too. The `gpg-agent` 
 - **`--deny-path` wins.** If you specify `--deny-path ~/.gnupg` alongside `--allow-gpg-signing`, the deny takes precedence — all GPG allows are suppressed.
 - **`GNUPGHOME`** is not supported yet — only the default `~/.gnupg` location is allowed.
 
+## Gradle plugin workers and `JAVA_TOOL_OPTIONS`
+
+cplt injects `-Djava.net.preferIPv4Stack=true` via `JAVA_TOOL_OPTIONS` (see the JVM note above) so JVM localhost connections match the sandbox's `localhost:*` rules. Most JVM children read `JAVA_TOOL_OPTIONS` at startup, but **Gradle plugin workers** (WorkerExecutor process isolation, e.g. ktlint-gradle) fork JVMs with explicit `forkOptions {}` and do not reliably propagate the environment — the flag is lost, their dual-stack sockets produce IPv4-mapped `::ffff:127.0.0.1` addresses, and SBPL cannot match them.
+
+Symptom (even with `allow_localhost_any = true`):
+
+```
+org.gradle.internal.remote.internal.ConnectException: Could not connect to server [... port:NNNNN, addresses:[/127.0.0.1]]
+```
+
+**cplt mitigation (macOS, opt-in):** set `sandbox.gradle_init = true` and cplt installs a guarded init script at `$GRADLE_USER_HOME/init.d/cplt-sandbox.gradle` (or `~/.gradle/init.d/` when unset) on sandbox launch. It activates only inside the sandbox (`__CPLT_WRAPPED` guard) and applies `preferIPv4Stack` to the daemon plus `Test`/`JavaExec` forks. Opt-in because cplt does not write to tool config dirs by default. `WorkerExecutor` forks have no public configuration hook — for those, the plugin must propagate the environment itself:
+
+```kotlin
+forkOptions {
+    environment("JAVA_TOOL_OPTIONS", System.getenv("JAVA_TOOL_OPTIONS") ?: "")
+}
+```
+
+Known affected: `ktlint-gradle` ([JLLeitschuh/ktlint-gradle#1110](https://github.com/JLLeitschuh/ktlint-gradle/issues/1110)). SBPL itself cannot be fixed — macOS sandbox profiles have no primitive for IPv4-mapped addresses, which is why cplt uses the `preferIPv4Stack` workaround at all.
+
 ## JVM Attach API
 
 JVM testing frameworks like **MockK** (inline mocking), **Mockito** (inline agents), and **ByteBuddy** use the JVM Attach API for runtime class instrumentation. This API creates a Unix domain socket at `/tmp/.java_pid<PID>` — which the sandbox blocks by default.
@@ -345,6 +378,28 @@ Or for a single run: `cplt --allow-jvm-attach`
 **How it works:** The JVM creates a socket at `/tmp/.java_pid<PID>` (hardcoded path, not affected by `java.io.tmpdir`). A helper JVM process connects to this socket to load an instrumentation agent. The sandbox rule uses a regex pattern that only allows sockets matching `.java_pid<PID>` — all other Unix sockets in `/tmp` (including SSH agent, tmux, PostgreSQL) remain blocked.
 
 **Security note:** This opens a narrow IPC channel for `.java_pid*`-named sockets only. SSH agent access (`SSH_AUTH_SOCK`) is NOT exposed — on macOS it lives at `/private/tmp/com.apple.launchd.*/Listeners` which does not match the pattern.
+
+## MSBuild worker-node IPC
+
+`dotnet build` forks out-of-proc **worker nodes** that talk back to the client over a Unix domain socket at `/tmp/MSBuild<PID>` — which the sandbox blocks by default.
+
+Enable it:
+
+```bash
+cplt config set sandbox.allow_msbuild true
+```
+
+Or for a single run: `cplt --allow-msbuild`
+
+**When to enable:**
+
+- Any `dotnet build`/`dotnet test`/`dotnet run` invocation that fails to spin up MSBuild worker nodes inside the sandbox
+
+**How it works:** MSBuild names its out-of-proc worker-node pipe `MSBuild<PID>` (`NamedPipeUtil.GetPlatformSpecificPipeName`, prefixed with `/tmp/` on Unix). The sandbox rule uses a regex pattern that only allows sockets matching this exact `MSBuild<PID>` form.
+
+This is a **different socket** from the persistent **MSBuild Server** (opt-in `dotnet build` acceleration feature that keeps a compiler process alive between builds), which names its pipe `MSBuildServer-<hash>` (see [MSBuild-Server.md](https://github.com/dotnet/msbuild/blob/main/documentation/MSBuild-Server.md#pipe-name-convention--handshake)) — a name the `--allow-msbuild` regex does not match, so it remains blocked. To close this off structurally rather than relying only on the socket-path allowlist, cplt also unconditionally sets `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1` inside the sandbox, so `dotnet build` never attempts to start or reuse a persistent server — including one a process outside the sandbox may have already started.
+
+**Security note:** This opens a narrow IPC channel for `MSBuild<PID>`-named sockets only. SSH agent access and all other Unix sockets in `/tmp` (including the persistent MSBuild Server) remain blocked.
 
 ## Port restriction
 
@@ -464,6 +519,8 @@ AI agents and their third-party packages often send usage analytics and crash re
 2. **Proxy blocklist** — `posthog.com` is in `blocked-domains.txt` as a fallback for tools that ignore env vars.
 
 For the `oh-my-openagent` OpenCode plugin specifically, `OMO_DISABLE_POSTHOG=1` prevents PostHog from being initialised, so no network calls are made and no errors appear.
+
+> **oh-my-openagent transcripts:** the plugin's Claude Code hooks feature writes transcripts to `$CLAUDE_CONFIG_DIR/transcripts` (default `~/.claude`), which the sandbox denies for non-Claude agents — the write fails with `EACCES` and OpenCode aborts the prompt. cplt therefore injects `CLAUDE_CONFIG_DIR=<XDG_STATE_HOME>/opencode/claude-config` (falling back to `~/.local/state/opencode/claude-config` when `XDG_STATE_HOME` is unset) for OpenCode sessions, into the write-allowed OpenCode state dir. If you set `CLAUDE_CONFIG_DIR` yourself, cplt respects it — add that path to `allow.write` if it lives outside the OpenCode dirs.
 
 **If you use `allowed_domains` (allowlist mode):** The proxy blocklist is not consulted in this mode — the env var injection still suppresses telemetry silently.
 

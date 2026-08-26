@@ -20,6 +20,7 @@ pub fn explain_key(key_info: &ConfigKeyInfo, loaded: Option<&LoadedConfig>) {
     };
 
     let (current_value, from_file) = get_config_value(key_info, loaded);
+    let current_value = redact_sensitive_value(key_info, current_value);
     let type_str = type_label(key_info.value_type);
 
     println!("{bold}{}.{}{nc}", key_info.section, key_info.key);
@@ -75,6 +76,7 @@ pub fn explain_all(loaded: Option<&LoadedConfig>) {
             String::new()
         };
         let (current_value, from_file) = get_config_value(key, loaded);
+        let current_value = redact_sensitive_value(key, current_value);
         // Dim for default value, bold for override; yellow if dangerous key is enabled.
         let value_color = if !from_file {
             dim
@@ -128,6 +130,19 @@ fn format_toml_value(val: &toml::Value) -> String {
     }
 }
 
+/// Redact credential-bearing values before they are printed in a summary
+/// (`config show` / `config explain`). Currently only `proxy.upstream` can
+/// carry a `user:pass@` secret. `config get <key>` deliberately does NOT go
+/// through this — asking for a single key by name returns the raw value the
+/// user themselves stored.
+fn redact_sensitive_value(key_info: &ConfigKeyInfo, value: String) -> String {
+    if key_info.section == "proxy" && key_info.key == "upstream" {
+        crate::proxy::redact_upstream_url(&value)
+    } else {
+        value
+    }
+}
+
 // ── Config display (effective config) ────────────────────────────────
 
 /// Display the effective configuration from a config file merged with defaults.
@@ -171,6 +186,13 @@ pub fn display_config(loaded: Option<&LoadedConfig>) {
         proxy_enabled,
         src(c.proxy.enabled.is_some())
     );
+    let proxy_forced = c.proxy.forced.unwrap_or(false);
+    println!(
+        "{blue}[cplt]{nc}    forced           = {}{}{nc}{}",
+        if proxy_forced { yellow } else { green },
+        proxy_forced,
+        src(c.proxy.forced.is_some())
+    );
     println!(
         "{blue}[cplt]{nc}    port             = {}{}",
         c.proxy.port.unwrap_or(0),
@@ -182,14 +204,61 @@ pub fn display_config(loaded: Option<&LoadedConfig>) {
     if let Some(ref ad) = c.proxy.allowed_domains {
         println!("{blue}[cplt]{nc}    allowed_domains  = \"{ad}\"");
     }
+    let default_allowlist = c.proxy.default_allowlist.unwrap_or(false);
+    println!(
+        "{blue}[cplt]{nc}    default_allowlist = {}{}{nc}{}",
+        if default_allowlist { green } else { yellow },
+        default_allowlist,
+        src(c.proxy.default_allowlist.is_some())
+    );
     if let Some(ref lf) = c.proxy.log_file {
         println!("{blue}[cplt]{nc}    log_file         = \"{lf}\"");
+    }
+    if let Some(ref up) = c.proxy.upstream {
+        // Redact `user:pass@` userinfo — this summary is routinely pasted into
+        // issues/CI logs. The real Proxy-Authorization sent upstream is derived
+        // from the untouched URL at parse time and is unaffected.
+        println!(
+            "{blue}[cplt]{nc}    upstream         = \"{}\"",
+            crate::proxy::redact_upstream_url(up)
+        );
+    }
+    // No-proxy bypass list — plain hostnames, no secrets to redact.
+    if let Some(ref np) = c.proxy.upstream_no_proxy
+        && !np.is_empty()
+    {
+        println!("{blue}[cplt]{nc}    upstream_no_proxy = {np:?}");
     }
     println!(
         "{blue}[cplt]{nc}    log_level        = \"{}\"{}",
         c.proxy.log_level.as_deref().unwrap_or("none"),
         src(c.proxy.log_level.is_some())
     );
+    println!(
+        "{blue}[cplt]{nc}    timeout          = {}{}",
+        c.proxy.timeout.unwrap_or(60),
+        src(c.proxy.timeout.is_some())
+    );
+    // [proxy.subscriptions] — blocklist subscriptions (issue #144, Phase 1).
+    // Global-only, tighten-only. Shown only when configured.
+    if !c.proxy.subscriptions.blocklists.is_empty() {
+        println!(
+            "{blue}[cplt]{nc}    subscriptions.refresh   = \"{}\"",
+            c.proxy.subscriptions.refresh.as_deref().unwrap_or("manual")
+        );
+        println!(
+            "{blue}[cplt]{nc}    subscriptions.blocklists = ({} list(s))",
+            c.proxy.subscriptions.blocklists.len()
+        );
+        for source in &c.proxy.subscriptions.blocklists {
+            let pin = if source.sha256().is_some() {
+                " (sha256 pinned)"
+            } else {
+                ""
+            };
+            println!("{blue}[cplt]{nc}      - {}{pin}", source.url());
+        }
+    }
     println!();
 
     // [allow]
@@ -233,6 +302,13 @@ pub fn display_config(loaded: Option<&LoadedConfig>) {
 
     // [sandbox]
     println!("{blue}[cplt]{nc}  {dim}[sandbox]{nc}");
+    match c.sandbox.preset {
+        Some(preset) => println!(
+            "{blue}[cplt]{nc}    preset                = {preset}{}",
+            src(true)
+        ),
+        None => println!("{blue}[cplt]{nc}    preset                = {dim}standard (default){nc}"),
+    }
     let validate = c.sandbox.validate.unwrap_or(true);
     println!(
         "{blue}[cplt]{nc}    validate              = {}{}",
@@ -315,6 +391,19 @@ pub fn display_config(loaded: Option<&LoadedConfig>) {
         scratch,
         src(c.sandbox.scratch_dir.is_some())
     );
+    let audit = c.sandbox.audit.unwrap_or(true);
+    println!(
+        "{blue}[cplt]{nc}    audit                 = {}{}",
+        audit,
+        src(c.sandbox.audit.is_some())
+    );
+    match c.sandbox.use_bubblewrap {
+        Some(v) => println!(
+            "{blue}[cplt]{nc}    use_bubblewrap        = {v}{}",
+            src(true)
+        ),
+        None => println!("{blue}[cplt]{nc}    use_bubblewrap        = auto-detect"),
+    }
     let quiet = c.sandbox.quiet.unwrap_or(false);
     println!(
         "{blue}[cplt]{nc}    quiet                 = {}{}",
@@ -462,5 +551,22 @@ mod tests {
         assert!(from_file);
         assert!(val.contains("8080"));
         assert!(val.contains("9090"));
+    }
+
+    #[test]
+    fn get_config_value_renders_upstream_no_proxy_list() {
+        // `config show` / `explain` render proxy.upstream_no_proxy as a plain
+        // list of hostnames (no secrets to redact).
+        let info = crate::config::lookup_key("proxy.upstream_no_proxy").unwrap();
+        let raw = "[proxy]\nupstream_no_proxy = [\"internal.example.com\", \"corp.example\"]\n";
+        let loaded = LoadedConfig {
+            config: Config::parse(raw).unwrap(),
+            raw: raw.to_string(),
+            path: std::path::PathBuf::from("/tmp/fake"),
+        };
+        let (val, from_file) = get_config_value(info, Some(&loaded));
+        assert!(from_file);
+        assert!(val.contains("internal.example.com"), "got: {val}");
+        assert!(val.contains("corp.example"), "got: {val}");
     }
 }

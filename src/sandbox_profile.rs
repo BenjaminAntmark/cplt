@@ -33,6 +33,7 @@ pub struct ProfileOptions<'a> {
     pub home_dir: &'a Path,
     pub extra_read: &'a [PathBuf],
     pub extra_write: &'a [PathBuf],
+    pub allow_socket: &'a [PathBuf],
     pub extra_deny: &'a [PathBuf],
     /// If `Some`, only include these home tool dirs (tighter profile via discovery).
     /// If `None`, all known home tool dirs are included.
@@ -43,6 +44,10 @@ pub struct ProfileOptions<'a> {
     pub extra_ports: &'a [u16],
     pub localhost_ports: &'a [u16],
     pub proxy_port: Option<u16>,
+    /// Force all egress through the proxy: restrict the SBPL `network-outbound`
+    /// rule to `localhost:{proxy_port}` only, dropping the default `*:443`
+    /// allowance (#53). Consumed by the SBPL builder.
+    pub proxy_forced: bool,
     /// Allow reading .env files and private keys in the project dir.
     pub allow_env_files: bool,
     /// Allow outbound TCP to localhost on all ports.
@@ -60,6 +65,11 @@ pub struct ProfileOptions<'a> {
     /// Needed when Java is installed outside TOOL_READ_DIRS (e.g. ~/hostedtoolcache,
     /// sdkman, or other version managers).
     pub java_home: Option<&'a Path>,
+    /// DOTNET_ROOT directory for SDK read + dylib loading.
+    /// Needed when the .NET SDK is installed outside TOOL_READ_DIRS (e.g.
+    /// ~/hostedtoolcache via actions/setup-dotnet, or dotnet-install.sh into
+    /// a custom directory under $HOME).
+    pub dotnet_root: Option<&'a Path>,
     /// Global git hooks directory from `core.hooksPath`.
     /// Git needs to read and execute hooks from this directory for commits.
     pub git_hooks_path: Option<&'a Path>,
@@ -81,6 +91,8 @@ pub struct ProfileOptions<'a> {
     pub deny_clipboard: bool,
     /// Allow JVM Attach API unix sockets in /tmp (.java_pid* pattern only).
     pub allow_jvm_attach: bool,
+    /// Allow MSBuild worker-node unix sockets in /tmp (MSBuild<pid> pattern only).
+    pub allow_msbuild: bool,
     /// Allow Docker/Colima/OrbStack daemon socket and ~/.docker read access.
     pub allow_docker: bool,
     /// Electron app bundle Contents directory (e.g., VS Code .app/Contents).
@@ -154,12 +166,14 @@ pub fn generate_profile(opts: &ProfileOptions) -> String {
     );
     emit_copilot_install(&mut sb, opts.copilot_install_dir);
     emit_java_home(&mut sb, opts.java_home);
+    emit_dotnet_root(&mut sb, opts.dotnet_root);
     emit_electron_app(&mut sb, opts.electron_app_dir);
     emit_system_files(&mut sb);
     emit_temp_rules(
         &mut sb,
         opts.allow_tmp_exec,
         opts.allow_jvm_attach,
+        opts.allow_msbuild,
         opts.scratch_dir,
         allow_chromium_runtime,
     );
@@ -169,6 +183,7 @@ pub fn generate_profile(opts: &ProfileOptions) -> String {
     emit_denied_dotfile_overrides(&mut sb, &home, opts.extra_read);
     emit_gpg_signing_rules(&mut sb, &home, opts.allow_gpg_signing, opts.extra_deny);
     emit_docker_rules(&mut sb, &home, opts.allow_docker, opts.extra_deny);
+    emit_socket_rules(&mut sb, opts.allow_socket, opts.extra_deny);
     emit_network_rules(
         &mut sb,
         &home,
@@ -176,11 +191,15 @@ pub fn generate_profile(opts: &ProfileOptions) -> String {
         opts.allow_localhost_any,
         opts.proxy_port,
         opts.localhost_ports,
+        opts.proxy_forced,
     );
     // Sensitive project file denies MUST come after all user-configured allows.
     // SBPL uses last-match-wins, so a user allow like `allow.read = ["~/Repos"]`
     // would override the .env deny if emitted before it.
     emit_sensitive_project_denies(&mut sb, &project, opts.allow_env_files);
+    // Same reason: keeps exec-allowed DOTNET_ROOT subtrees non-writable even
+    // when a user allow.write covers them (write-then-exec).
+    emit_dotnet_exec_denies(&mut sb, opts.dotnet_root);
 
     sb
 }
@@ -327,12 +346,36 @@ fn emit_home_access(sb: &mut String, home: &str, agent: Agent, agent_dirs: &[Age
                 sbpl!(sb, "(deny file-map-executable (subpath \"{path}\"))");
             }
             // Explicitly deny writes on exec-only dirs (prevents write+exec persistence
-            // even when a parent dir is writable — SBPL uses most-specific match)
+            // even when a parent dir is writable — this deny is emitted after the
+            // parent allow, so SBPL last-match-wins lets it override)
             if !dir.write && dir.process_exec {
                 sbpl!(sb, "(deny file-write* (subpath \"{path}\"))");
             }
         }
         sbpl!(sb);
+    }
+
+    // Claude Code: the config dir is writable (sessions, history, credentials),
+    // but a few artifacts auto-execute on the HOST the next time `claude` runs
+    // outside the sandbox — a persistence vector the agent never needs to write
+    // mid-session. Deny those specifically (emitted after the dir-wide allow
+    // above, so SBPL last-match-wins lets the deny override). settings.json,
+    // commands/, agents/, skills/ stay
+    // writable: Claude legitimately authors them and they require user invocation.
+    // macOS only — Landlock cannot deny a subpath within an allowed dir (see SECURITY.md).
+    //
+    // Apply to every writable grant rather than the first one: the default layout
+    // grants both ~/.claude (the data dir these subpaths live under) and the
+    // ~/.claude.json file, and we must not depend on their ordering. The deny on
+    // a file grant (~/.claude.json/statusline.sh) can never match a real path, so
+    // it is a harmless no-op; the deny on the data dir is the one that matters.
+    if matches!(agent, Agent::Claude) {
+        for cfg in agent_dirs.iter().filter(|d| d.write) {
+            for sub in ["statusline.sh", "plugins"] {
+                let p = cfg.path.join(sub).display().to_string();
+                sbpl!(sb, "(deny file-write* (subpath \"{p}\"))");
+            }
+        }
     }
 
     // GitHub CLI auth — Copilot spawns `gh auth token` which reads these specific files.
@@ -482,6 +525,14 @@ fn emit_system_access(
     // Git config (read-only)
     sbpl!(sb, ";; Git config (read-only)");
     sbpl!(sb, "(allow file-read* (literal \"{home}/.gitconfig\"))");
+    sbpl!(
+        sb,
+        "(allow file-read* (literal \"{home}/.gitconfig.local\"))"
+    );
+    sbpl!(
+        sb,
+        "(allow file-read* (literal \"{home}/.gitignore_global\"))"
+    );
     sbpl!(
         sb,
         "(allow file-read* (literal \"{home}/.config/git/config\"))"
@@ -753,6 +804,63 @@ fn emit_java_home(sb: &mut String, java_home: Option<&Path>) {
     }
 }
 
+/// Allow executing the dotnet host and loading .NET SDK libraries from DOTNET_ROOT.
+/// Needed when the SDK is installed outside TOOL_READ_DIRS — e.g.
+/// actions/setup-dotnet's ~/hostedtoolcache, or dotnet-install.sh into a
+/// custom directory under $HOME.
+fn emit_dotnet_root(sb: &mut String, dotnet_root: Option<&Path>) {
+    if let Some(dir) = dotnet_root {
+        let p = dir.to_string_lossy();
+        sbpl!(
+            sb,
+            ";; DOTNET_ROOT — dotnet host exec + SDK read/dylib loading"
+        );
+        sbpl!(sb, "(allow file-read* (subpath \"{p}\"))");
+        sbpl!(sb, "(allow file-map-executable (subpath \"{p}\"))");
+        // DOTNET_ROOT may be ~/.dotnet, whose writable CLI-state rule denies
+        // process execution. Re-allow only the trusted host; the matching
+        // write-deny is emitted later, by `emit_dotnet_exec_denies`.
+        sbpl!(sb, "(allow process-exec (literal \"{p}/dotnet\"))");
+        // `dotnet build` doesn't just run the top-level host — MSBuild forks
+        // out-of-proc compiler workers straight out of the SDK install, e.g.
+        // {p}/sdk/<ver>/Roslyn/bincore/csc and VBCSCompiler, plus apphost
+        // templates copied out of {p}/sdk and {p}/shared. Without exec on
+        // these subtrees, `dotnet build` gets past restore/host-launch and
+        // then fails with "Operation not permitted" the moment MSBuild tries
+        // to spawn csc. Scoped to sdk/shared (not the whole DOTNET_ROOT) so
+        // CLI state files written directly under ~/.dotnet (telemetry
+        // sentinel, tool manifests) keep their normal write access.
+        for subdir in ["sdk", "shared"] {
+            sbpl!(sb, "(allow process-exec (subpath \"{p}/{subdir}\"))");
+        }
+        sbpl!(sb);
+    }
+}
+
+/// Keep every exec-allowed DOTNET_ROOT subtree read-only.
+///
+/// These paths are the only ones where cplt re-grants `process-exec` inside a
+/// tree that is otherwise writable, so write access to them is a
+/// write-then-exec primitive: drop a binary into `$DOTNET_ROOT/sdk` and run
+/// it, bypassing the `allow_tmp_exec` / `allow_cache_exec` gates entirely.
+///
+/// Emitted AFTER `emit_user_allows` because SBPL is last-match-wins: a user
+/// `allow.write` covering DOTNET_ROOT (e.g. `allow.write = ["~/.dotnet"]`, or
+/// any parent of it) would otherwise override a write-deny emitted alongside
+/// the exec allows and silently reopen the hole. Same rationale as
+/// `emit_sensitive_project_denies`.
+fn emit_dotnet_exec_denies(sb: &mut String, dotnet_root: Option<&Path>) {
+    if let Some(dir) = dotnet_root {
+        let p = dir.to_string_lossy();
+        sbpl!(sb, ";; DOTNET_ROOT — exec-allowed paths stay read-only");
+        sbpl!(sb, "(deny file-write* (literal \"{p}/dotnet\"))");
+        for subdir in ["sdk", "shared"] {
+            sbpl!(sb, "(deny file-write* (subpath \"{p}/{subdir}\"))");
+        }
+        sbpl!(sb);
+    }
+}
+
 /// Allow reading and loading shared libraries from an Electron app bundle.
 /// Needed when Copilot CLI uses VS Code's (or similar editor's) Electron as its
 /// Node.js runtime — dyld must load `Electron Framework.framework` from within
@@ -791,6 +899,7 @@ fn emit_temp_rules(
     sb: &mut String,
     allow_tmp_exec: bool,
     allow_jvm_attach: bool,
+    allow_msbuild: bool,
     scratch_dir: Option<&Path>,
     allow_chromium_runtime: bool,
 ) {
@@ -853,6 +962,38 @@ fn emit_temp_rules(
             r#"(allow network-bind (local unix-socket (regex #"^/private/var/folders/.+/T/\.java_pid")))"#,
             r#"(allow network-inbound (local unix-socket (regex #"^/private/var/folders/.+/T/\.java_pid")))"#,
             r#"(allow network-outbound (remote unix-socket (regex #"^/private/var/folders/.+/T/\.java_pid")))"#,
+        ] {
+            sbpl!(sb, "{op}");
+        }
+    }
+    if allow_msbuild {
+        // Allow Unix domain socket operations for MSBuild worker-node IPC.
+        //
+        // `dotnet build` forks out-of-proc worker nodes that communicate with
+        // the client over a Unix domain socket at /private/tmp/MSBuild<pid>
+        // (see NamedPipeUtil.GetPlatformSpecificPipeName in the MSBuild source).
+        //
+        // This is NOT the persistent MSBuild Server: that feature uses a
+        // differently-named socket, /private/tmp/MSBuildServer-<hash> (see
+        // MSBuild-Server.md's "pipe name convention"), which the regex below
+        // does not match and which therefore remains blocked. Reuse of a
+        // persistent server — including one started outside this sandbox — is
+        // additionally disabled by setting DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1
+        // (see sandbox_env.rs), so `dotnet build` never attempts to create or
+        // connect to that server pipe in the first place.
+        //
+        // All three socket operations are required (same pattern as JVM attach):
+        //   - network-bind:    the worker node creates the socket
+        //   - network-inbound: the worker node accepts client connections
+        //   - network-outbound: the client connects to the socket
+        //
+        // SECURITY: regex is anchored with ^ and $ to the exact MSBuild<pid>
+        // filename directly under /private/tmp — this does not grant broad
+        // /private/tmp socket access (SSH_AUTH_SOCK etc. remain unaffected).
+        for op in &[
+            r#"(allow network-bind (local unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#,
+            r#"(allow network-inbound (local unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#,
+            r#"(allow network-outbound (remote unix-socket (regex #"^/private/tmp/MSBuild[0-9]+$")))"#,
         ] {
             sbpl!(sb, "{op}");
         }
@@ -930,6 +1071,16 @@ fn emit_deny_rules(sb: &mut String, home: &str, extra_deny: &[PathBuf]) {
     // Credential files inside allowed tool dirs (overridable with --allow-read)
     for file in DENIED_HOME_SUBPATHS {
         sbpl!(sb, "(deny file-read* (literal \"{home}/{file}\"))");
+        sbpl!(sb, "(deny file-write* (literal \"{home}/{file}\"))");
+    }
+    // These files must stay read-only even when an overlapping path is writable
+    // (for example a temporary HOME under /private/var/folders).
+    for file in [
+        ".gitconfig",
+        ".gitconfig.local",
+        ".gitignore_global",
+        ".config/git/config",
+    ] {
         sbpl!(sb, "(deny file-write* (literal \"{home}/{file}\"))");
     }
     for path in extra_deny {
@@ -1083,6 +1234,53 @@ const DOCKER_SOCKET_PATHS: &[&str] = &[
     "Library/Application Support/rancher-desktop/lima/docker.sock", // Rancher Desktop
 ];
 
+fn emit_socket_rules(sb: &mut String, allow_socket: &[PathBuf], extra_deny: &[PathBuf]) {
+    if allow_socket.is_empty() {
+        return;
+    }
+
+    sbpl!(sb, ";; Unix domain sockets (--allow-socket)");
+    for path in allow_socket {
+        let path_str = path.to_string_lossy();
+
+        // SECURITY: check if the user explicitly denied the socket path
+        let mut denied = false;
+        for d in extra_deny {
+            if path == d || path.starts_with(d) {
+                denied = true;
+                break;
+            }
+        }
+        if denied {
+            sbpl!(
+                sb,
+                ";; Socket access skipped: --deny-path overlaps with {}",
+                path_str
+            );
+            continue;
+        }
+
+        sbpl!(sb, "(allow file-read* (literal \"{}\"))", path_str);
+        sbpl!(sb, "(allow file-write* (literal \"{}\"))", path_str);
+        sbpl!(
+            sb,
+            "(allow network-outbound (remote unix-socket (literal \"{}\")))",
+            path_str
+        );
+        sbpl!(
+            sb,
+            "(allow network-bind (local unix-socket (literal \"{}\")))",
+            path_str
+        );
+        sbpl!(
+            sb,
+            "(allow network-inbound (local unix-socket (literal \"{}\")))",
+            path_str
+        );
+    }
+    sbpl!(sb);
+}
+
 /// Allow Docker access when `--allow-docker` is set.
 ///
 /// Emitted AFTER `emit_deny_rules` (which denies all of `~/.docker`).
@@ -1167,6 +1365,7 @@ fn emit_network_rules(
     allow_localhost_any: bool,
     proxy_port: Option<u16>,
     localhost_ports: &[u16],
+    proxy_forced: bool,
 ) {
     // Network — outbound restricted to HTTPS/HTTP, localhost blocked by default.
     // Copilot CLI connects directly to api.githubcopilot.com:443 etc.
@@ -1185,7 +1384,20 @@ fn emit_network_rules(
     // All Copilot/GitHub APIs use HTTPS — port 80 is not needed and would
     // allow unencrypted exfiltration. Use --allow-port 80 if required.
     sbpl!(sb, "(deny network-outbound (remote tcp))");
-    sbpl!(sb, "(allow network-outbound (remote ip \"*:443\"))");
+    // Proxy-forced mode (#53): do NOT allow direct egress to `*:443`. Instead
+    // the only outbound allowance is `localhost:{proxy_port}`, emitted below with
+    // the other localhost carve-outs. Unlike Landlock (port-based), SBPL CAN pin
+    // to localhost, so this gives macOS FULL enforcement with no residual: a
+    // direct connect to any remote host on :443 is denied and all HTTPS must go
+    // through the CONNECT proxy, defeating the `env -u HTTPS_PROXY` bypass.
+    //
+    // Fail closed: if `proxy_forced` is set but `proxy_port` is None (a
+    // contradiction the orchestration already prevents), we emit NO outbound-443
+    // rule and NO localhost proxy carve-out — the deny-by-default profile then
+    // blocks all remote TCP, which is the safe failure rather than an open one.
+    if !proxy_forced {
+        sbpl!(sb, "(allow network-outbound (remote ip \"*:443\"))");
+    }
 
     // Extra ports (e.g., MCP servers, custom services)
     for port in extra_ports {
@@ -1254,4 +1466,161 @@ fn emit_network_rules(
         sb,
         "(allow network-outbound (remote unix-socket (subpath \"{home}/.gradle\")))"
     );
+}
+
+// ── Tests (cross-platform: SBPL text generation only) ──────────
+//
+// These assert the generated profile *string* contains the right rules. They
+// do NOT prove the macOS kernel enforces them — that is verified at runtime by
+// the `integration` suite, which can only run on macOS/CI.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal `ProfileOptions` for SBPL-string tests.
+    fn test_options<'a>(
+        project_dir: &'a std::path::Path,
+        home_dir: &'a std::path::Path,
+    ) -> ProfileOptions<'a> {
+        ProfileOptions {
+            project_dir,
+            home_dir,
+            extra_read: &[],
+            extra_write: &[],
+            allow_socket: &[],
+            extra_deny: &[],
+            existing_home_tool_dirs: None,
+            existing_app_dirs: None,
+            extra_ports: &[],
+            localhost_ports: &[],
+            proxy_port: None,
+            proxy_forced: false,
+            allow_env_files: false,
+            allow_localhost_any: false,
+            scratch_dir: None,
+            allow_tmp_exec: false,
+            copilot_install_dir: None,
+            java_home: None,
+            dotnet_root: None,
+            git_hooks_path: None,
+            git_common_dir: None,
+            allow_gpg_signing: false,
+            deny_clipboard: false,
+            allow_jvm_attach: false,
+            allow_msbuild: false,
+            allow_docker: false,
+            electron_app_dir: None,
+            agent: crate::agent::Agent::Copilot,
+            agent_dirs: &[],
+            allow_cache_exec: &[],
+            allow_cache_exec_any: false,
+            allow_browser: false,
+        }
+    }
+
+    #[test]
+    fn default_path_allows_wildcard_443() {
+        // Regression guard: with proxy_forced=false the broad `*:443` allowance
+        // must remain exactly as before #53.
+        let project = std::path::Path::new("/projects/app");
+        let home = std::path::Path::new("/Users/test");
+        let opts = test_options(project, home);
+        assert!(!opts.proxy_forced);
+        let p = generate_profile(&opts);
+
+        assert!(p.contains("(allow network-outbound (remote ip \"*:443\"))"));
+    }
+
+    #[test]
+    fn proxy_forced_replaces_443_with_localhost_proxy() {
+        // #53: with proxy_forced=true the broad `*:443` rule is dropped and the
+        // only outbound allowance is `localhost:{proxy_port}` — SBPL can pin to
+        // localhost, so macOS gets full enforcement with no residual.
+        let project = std::path::Path::new("/projects/app");
+        let home = std::path::Path::new("/Users/test");
+        let mut opts = test_options(project, home);
+        opts.proxy_forced = true;
+        opts.proxy_port = Some(8080);
+        let p = generate_profile(&opts);
+
+        assert!(
+            p.contains("(allow network-outbound (remote ip \"localhost:8080\"))"),
+            "proxy_forced must pin outbound to the localhost proxy port"
+        );
+        assert!(
+            !p.contains("\"*:443\""),
+            "proxy_forced must drop the broad *:443 allowance"
+        );
+    }
+
+    /// #126 Tier 1b: SBPL uses last-match-wins, so every security `(deny ...)`
+    /// MUST be emitted AFTER the broader `(allow ...)` it overrides. Nothing
+    /// asserted this ordering, so reordering a deny before its allow (silently
+    /// permitting `.git/config` writes or credential reads) left every other test
+    /// green. This pins the byte-offset ordering for the sensitive rules.
+    #[test]
+    fn sensitive_denies_come_after_their_broader_allows() {
+        let project = std::path::Path::new("/projects/app");
+        let home = std::path::Path::new("/Users/test");
+        let p = generate_profile(&test_options(project, home));
+
+        // Helper: assert `allow` appears strictly before `deny` in the profile.
+        let assert_deny_after_allow = |allow: &str, deny: &str| {
+            let a = p
+                .find(allow)
+                .unwrap_or_else(|| panic!("expected allow rule missing from profile: {allow}"));
+            let d = p
+                .find(deny)
+                .unwrap_or_else(|| panic!("expected deny rule missing from profile: {deny}"));
+            assert!(
+                a < d,
+                "SBPL last-match-wins violated: deny must come AFTER its allow.\n  \
+                 allow @ {a}: {allow}\n  deny  @ {d}: {deny}"
+            );
+        };
+
+        // Project-dir write allow must precede the .git write denies it overrides.
+        assert_deny_after_allow(
+            r#"(allow file-write* (subpath "/projects/app"))"#,
+            r#"(deny file-write* (subpath "/projects/app/.git/hooks"))"#,
+        );
+        assert_deny_after_allow(
+            r#"(allow file-write* (subpath "/projects/app"))"#,
+            r#"(deny file-write* (literal "/projects/app/.git/config"))"#,
+        );
+        assert_deny_after_allow(
+            r#"(allow file-write* (subpath "/projects/app"))"#,
+            r#"(deny file-write* (literal "/projects/app/.cplt.toml"))"#,
+        );
+
+        // The broad ~/.m2 tool-dir read allow must precede the credential-file deny
+        // (`.m2/settings.xml` lives inside the allowed dir — DENIED_HOME_SUBPATHS).
+        assert_deny_after_allow(
+            r#"(allow file-read* (subpath "/Users/test/.m2"))"#,
+            r#"(deny file-read* (literal "/Users/test/.m2/settings.xml"))"#,
+        );
+        assert_deny_after_allow(
+            r#"(allow file-read* (subpath "/Users/test/.gradle"))"#,
+            r#"(deny file-read* (literal "/Users/test/.gradle/gradle.properties"))"#,
+        );
+    }
+
+    #[test]
+    fn proxy_forced_without_port_fails_closed_no_443() {
+        // Defensive fail-closed: proxy_forced with no proxy port is a
+        // contradiction the orchestration prevents, but the profile must still
+        // omit `*:443` (deny remote TCP) rather than re-emit the broad allow.
+        let project = std::path::Path::new("/projects/app");
+        let home = std::path::Path::new("/Users/test");
+        let mut opts = test_options(project, home);
+        opts.proxy_forced = true;
+        opts.proxy_port = None;
+        let p = generate_profile(&opts);
+
+        assert!(
+            !p.contains("\"*:443\""),
+            "fail-closed: proxy_forced without a port must not emit *:443"
+        );
+    }
 }
